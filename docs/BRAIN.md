@@ -127,9 +127,10 @@ A reconnect, skipped phrase, conflicting edit or changed privacy scope ends this
 
 ### When a reminder becomes due
 
-“Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. Explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.
+“Remind me in five minutes to check the tea” schedules one timer. “Remind me when you see the tea” waits for an observation. Seeing tea cannot trigger the timer. For a new spoken timer, explicit relative delays use the same duration parser as timed Quiet and support up to 24 hours.
 
 - A timer has a `due_at` in Unix seconds. An optional `deadline_at` sets the expiry. A prior record with only an expiry must be given a due time before it can fire.
+- The reminder API takes an absolute `due_at`, not a relative delay. The `remind` tool also uses an absolute `due_at` when editing a timer. Omit an unchanged timestamp; `deadline_at: null` clears the expiry. Check `GET /v1/pet/{id}/reminders` for the stored times rather than inferring them from an acknowledgment.
 - The activity loop checks for due timers about once a second. It can recover an overdue timer after restart. Human speech, Quiet and STOP take priority. A canceled, changed or expired reminder cannot use an older delivery attempt.
 - Before claiming a due timer, the local HTTP adapter checks the selected model in the provider’s catalog. If the endpoint is remote, unreachable or missing that model, the timer stays armed. A listing cannot guarantee that inference will succeed. See the [outage and restart tests](../code/tests/test_standing_intents_and_actr.py).
 - On the local Mac, try “Remind me in a bit to stir the tea.” After Pip asks for the delay, “In five minutes” can finish that request. A spoken question needs a matching playback receipt. Answer in the same conversation on the very next turn within 60 seconds. An intervening turn, STOP, forgetting the request or restarting discards the question. The [reminder tool](../code/laptop/src/desk_robot/pet_brain.py) links a successful save to the original request.
@@ -155,6 +156,8 @@ armed (deadline_at <= now)  ──expire_due_intents──────▶ expire
 
 ### Linked forgetting cascade
 
+The `pet forget` command calls `POST /v1/pet/{id}/forget`. It clears linked context but **retains the stored episode**. To delete the episode itself and clear linked context, use `DELETE /v1/pet/{id}/memories/{event_id}` with operator access. The [session tests](../code/tests/test_phase7_virtual_sessions.py) check both outcomes.
+
 `"don't remember this"` / `"keep this between us"` (and `forget_episode` / `POST /v1/pet/{id}/forget`) invoke `_forget_linked_context_tx()` inside one atomic transaction:
 1. Deletes matching rows from `short_lived_ideas` (`source_event_id IN (...)`).
 2. Removes matching rows from `standing_intents` (`source_event_id IN (...)`).
@@ -171,10 +174,10 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 | --- | --- | --- |
 | `look` | Read (concurrent) | Capture/inspect a fresh camera frame from the enabled sensor (checked for age & consent; `verified_motion=False`). |
 | `inspect` | Read (concurrent) | Fetch bounded read-only hardware/job receipts (`target`: `status`, `aux_status`, `pickup_status`) with `FUEL_SAMPLE_MAX_AGE_MS` freshness enforcement, `head_unreachable` handling, and truthfulness vetoes (`verified_motion=False`, `verified_charging=False`). |
-| `recall` | Read (concurrent) | **2-step search-then-read** query against local per-pet SQLite (FTS5 + ACT-R Petrov O(1)) and spatial sightings (`scope`: `all\|memory\|spatial` for independent consent isolation); respects privacy fence and Q21 local answer on remote endpoints. |
+| `recall` | Read (concurrent) | Use `search` with `scope` set to `all`, `memory` or `spatial`. Use `read` with nonempty `event_ids` for full episode details. A spatial sighting records history, not current presence. The Q21 local-answer rule still applies on remote endpoints. |
 | `express` | Write (serial) | Send `/api/face` mood cue and optionally push compact `ExpressionStyle` via `POST /api/expression_style` (NVS `dr_expr`; head owns offline blink/listening/gaze). |
-| `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope: private|shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
-| `idea` | Write (serial) | `save`/`revisit`/`retire` short-lived privacy-scoped ideas (zero obligation or motion authority). |
+| `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope`: `private` or `shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
+| `idea` | Write (serial) | Use `save`, `revisit` or `retire` for short-lived ideas. Use `promote_project` for a new project and `update_project`, `pause_project` or `retire_project` with `project_id` for an existing one. None grants motion authority. |
 | `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.approach()`, which checks the current turn and authorizes one job before calling `navigate()`. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
@@ -301,11 +304,11 @@ and results. When Pip skips looking, the scored frame is a control only.
 `quiet_after_tools_days` requires an explicit choice. Blank completions have
 their own count, and a missed deadline is a deferral.
 
-For the first isolated sighting, the replay sends six synthetic first-turn
-requests in mirrored order. It keeps the original observation, substitutes a
-different object at the same timestamp, then omits the observation. It skips
-labels mentioned elsewhere in the request. Read the six `choices` as two
-proposals per condition, not six independent weeks. Compare `first_choice`
+For the first isolated sighting, the replay sends two synthetic first-turn
+requests per condition in mirrored order. It keeps the original observation,
+substitutes a different object at the same timestamp, then omits the
+observation. It skips labels mentioned elsewhere in the request. Read the
+`choices` by condition, not as independent weeks. Compare `first_choice`
 before interpreting `target`: a valid desk Look with a null target matched
 neither label. It need not be a survey. A different choice, including
 deliberate silence, is not a failed search. Check for a fixed preference
@@ -377,7 +380,7 @@ Read the current revision before editing constraints. The update replaces the fu
 
 ### Mac Operator, Review, Virtual UI & Tool API routes (`api_pet_routes.py`, `api_virtual_ui.py`)
 
-- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `GET /v1/pet/{id}/outcomes/{outcome_id}`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST/DELETE /v1/pet/{id}/ideas`, `GET /v1/pet/{id}/projects`, `POST /v1/pet/{id}/projects/{project_id}`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`, `POST /v1/pet/{id}/review-selection`, `DELETE /v1/pet/{id}/review-selection/{selection_id}`, `GET /v1/review/{selection_id}` (read-only scoped review, purged on `/forget`)
+- Operator (`DESK_ROBOT_API_TOKEN`): `GET /v1/pets`, `GET /v1/pet/{id}/profile`, `GET /v1/pet/{id}/outcomes`, `GET /v1/pet/{id}/outcomes/{outcome_id}`, `POST /v1/pet/{id}/feedback`, `POST /v1/pet/{id}/behavior`, `POST /v1/pet/{id}/behavior/undo`, `POST /v1/pet/{id}/habits/reset`, `GET/POST /v1/pet/{id}/reminders`, `DELETE /v1/pet/{id}/reminders/{intent_id}`, `POST /v1/pet/{id}/turn`, `POST /v1/pet/{id}/forget`, `DELETE /v1/pet/{id}/memories/{event_id}`, `POST /v1/pet/{id}/attention`, `GET /v1/pet/{id}/context`, `GET/POST /v1/pet/{id}/ideas`, `DELETE /v1/pet/{id}/ideas/{idea_id}`, `GET /v1/pet/{id}/projects`, `POST /v1/pet/{id}/projects/{project_id}`, `GET/POST /v1/pet/{id}/habits`, `GET/POST /v1/pet/{id}/constraints`, `POST /v1/pet/{id}/review-selection`, `DELETE /v1/pet/{id}/review-selection/{selection_id}`, `GET /v1/review/{selection_id}` (read-only scoped review, purged on `/forget`)
 - Remote-capable assistant review: the operator's `POST /v1/pet/{id}/review-selection` with `remote_inference: true` returns a wholly made-up example, without a selection ID, original interaction details, or real timing or status. Review and edit the example before manually sharing it. It does not diagnose the actual selected interaction, and nothing is shared automatically. For an entirely local assistant, select the actual outcome with `remote_inference: false` instead.
 - Virtual UI (CSRF-protected loopback session): `GET /ui`, `GET /ui/api/pet/{id}/state`, `POST /ui/api/pet/{id}/turn`, `POST /ui/api/pet/{id}/permissions`, `POST /ui/api/pet/{id}/quiet`, `POST /ui/api/pet/{id}/stop`, `POST /ui/api/pet/{id}/start` (virtual interactive pet resume; if a switched body remains paused, use **Resume pet** once the prior task finishes; Motion stays off), `GET /ui/api/pet/{id}/desk`, `POST /ui/api/pet/{id}/desk/action`
 - Signed voice-turn bridge (`DESK_ROBOT_TOOL_TOKEN` + HMAC `DESK_ROBOT_SPEECH_TOKEN` receipt, rejects operator token): `POST /v1/pet/{robot_id}/voice-turn` (`motor_authorized=False`, `pickup_authorized=False`)
