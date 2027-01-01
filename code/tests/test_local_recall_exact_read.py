@@ -646,6 +646,50 @@ async def test_location_support_across_query_wording(
         if remove_old:
             assert "amber rack" not in json.dumps(prompts)
 
+    # Independent fork: no owner question, same two searches, no real model.
+    from test_project_brain_tool_outcome import _authorized_project_session
+    from test_project_week import _activity_prompt, _measure_activity
+
+    private = []
+
+    def model(request):
+        private.append(_activity_prompt(request))
+        name, args = "stay_silent", {}
+        if len(private) <= 2:
+            name = "recall"
+            args = dict(search, query=("blue bike", "blue bicycle")[len(private) - 1])
+        return httpx.Response(200, json={"message": {"tool_calls": [
+            {"function": {"name": name, "arguments": args}},
+        ]}})
+
+    root = tmp_path / "initiative-rephrase"
+    _copy_store(settings, root)
+    async with _authorized_project_session(root, tokens["DESK_ROBOT_API_TOKEN"], model) as session:
+        rt = session[0]
+        assert rt.memory.get_episode(rid, "current").summary == samples["current"]
+        state, *_, receipts = await _measure_activity(rt, desk=False)
+        assert len(private) == 3
+        assert all(p["role"] == "initiative" and not p["is_directed"] and p["event"] is None
+                   for p in private)
+        assert "cedar shelf" not in json.dumps(private[0])
+        assert [(r["name"], r["ok"]) for r in receipts] == [("recall", True)] * 2
+        for index, prompt in enumerate(private):
+            assert [r["data"] for r in (prompt.get("tool_results") or [])] == [
+                r["data"] for r in receipts[:index]
+            ]
+        visible = [
+            any(e["event_id"] == "current" and e["summary"] == samples["current"]
+                for e in r["data"]["memory_recall"]["episodes"])
+            for r in private[-1]["tool_results"]
+        ]
+        with capsys.disabled():
+            print("D2 initiative before/after rephrase", remove_old, visible)
+        assert visible[1]
+        if remove_old:
+            assert "amber rack" not in json.dumps(private)
+        assert state.last_activity_decision == "tool_only"
+        assert not rt.conversation.speaker.spoken
+
 
 async def test_completed_group_edit_keeps_unrelated_dialogue(fleet, tokens):
     from types import SimpleNamespace
