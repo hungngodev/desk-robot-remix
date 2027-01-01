@@ -404,6 +404,7 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
         elif case == "two-delays":
             answer = "In five or ten minutes."
         robot = other if case == "other-pet" else rid
+        start = len(speaker.spoken)
         result = await submit(
             answer, "answer", robot=robot, directed=case != "not-directed",
             model=chat if case == "spoken" else Proposal(),
@@ -412,6 +413,8 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
             "spoken", "typed", "spoken-without-initial-tool", "calendar", "single-receipt",
         ):
             assert result.tool_results[0]["data"]["created"]
+            if case == "single-receipt":
+                assert result.text == "Done." and speaker.spoken[start:] == [(rid, "Done.")]
             await submit(answer, "answer", model=Proposal())
             await submit(answer, "duplicate", model=Proposal())
             saved, = store.list_standing_intents(rid)
@@ -421,6 +424,12 @@ async def test_only_the_next_direct_timer_answer_completes_the_request(settings,
         else:
             assert not store.list_standing_intents(rid)
             assert not store.list_standing_intents(other)
+            if case == "outage":
+                row, = result.tool_results
+                assert row["name"] == "remind" and row["ok"] and row["data"]["created"] is False
+                # The same acknowledgment must not confirm an unsaved timer.
+                observed = result.text == "Done.", (rid, "Done.") in speaker.spoken[start:]
+                assert observed == (False, False), (result.text, speaker.spoken[start:])
     finally:
         await pet.close()
 
