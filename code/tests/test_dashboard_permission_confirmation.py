@@ -152,6 +152,8 @@ function statusUnavailable(retry) {
   assert.equal(opens, 0);
   assert.equal(timers.length, ['confirmed_auth', 'terminal'].includes(scenario) ? 0 : 1,
     'one status polling owner, retired by terminal status failure');
+  assert.equal(pending.size, 0);
+  console.log('permission-replay-complete');
 })().catch(error => {console.error(error); process.exitCode = 1});
 """
 
@@ -344,3 +346,5 @@ async def test_permission_confirmation_outlives_display_failure(
             timeout=7,
         )
         assert result.returncode == 0, result.stderr
+        # An unresolved promise alone cannot keep Node running.
+        assert "permission-replay-complete" in result.stdout.splitlines(), scenario
