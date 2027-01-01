@@ -1160,7 +1160,9 @@ async def test_project_selects_one_observed_subject_from_a_survey(
         assert not rt.conversation.speaker.spoken
 
 
-@pytest.mark.parametrize("case", ["focused", "hide_after_focus", "parallel", "ambiguous", "empty"])
+@pytest.mark.parametrize("case", [
+    "focused", "hide_after_focus", "source_roundtrip", "parallel", "ambiguous", "empty",
+])
 async def test_project_survey_then_focus_preserves_only_the_latest_offer(
     tmp_path, monkeypatch, case,
 ):
@@ -1184,7 +1186,19 @@ async def test_project_survey_then_focus_preserves_only_the_latest_offer(
                 assert len(json.loads(request.content)["messages"]) == 6
             assert "optional_idea_arguments_to_record_this_observation" not in rows[0]["data"]
             offer = rows[-1]["data"].get("optional_idea_arguments_to_record_this_observation")
-            if case in ("focused", "hide_after_focus"):
+            if case == "source_roundtrip":
+                assert offer == _record_view(context["active_projects"][0], "desk_view")
+                media, head = rt.virtual_media, rt.coordinator.heads[_ROBOT]
+                epoch = media.desk_epoch(_ROBOT)
+                revision, frame = media.desk_view_revision(_ROBOT), head.camera_identity
+                assert media.status(_ROBOT)["source"] == "virtual_desk"
+                for source in ("webcam", "virtual_desk"):
+                    meta = await post(f"/ui/api/pet/{_ROBOT}/media/source", {"source": source})
+                    assert meta["source"] == source
+                assert media.desk_epoch(_ROBOT) != epoch
+                assert media.desk_view_revision(_ROBOT) == revision
+                assert head.camera_identity == frame
+            elif case in ("focused", "hide_after_focus"):
                 assert offer == _record_view(context["active_projects"][0], "desk_view")
                 await post(f"/ui/api/pet/{_ROBOT}/desk/action", {
                     "action": "set_occluded", "name": "red keys",
