@@ -2328,6 +2328,20 @@ def _model_timing(start_ns, end_ns, reply):
     return {**row, "completed": True}
 
 
+@pytest.mark.parametrize("fields", [{"done": False}, {"done_reason": "length"}])
+async def test_week_rejects_partial_silence(tmp_path, monkeypatch, capsys, fields):
+    def model(request):
+        return httpx.Response(200, json={
+            "message": {"content": '{"action":"silence"}'}, **fields,
+        })
+
+    with pytest.raises(AssertionError, match="ModelDecisionError"):
+        await _week(tmp_path, monkeypatch, httpx.MockTransport(model), owner=False)
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["response"] for row in rows if "response" in row] == ["invalid_response"]
+    assert not any("silent_without_tools_days" in row for row in rows)
+
+
 def test_week_timing_separates_partial_requests_and_unreported_phases():
     assert _model_timing(100, 2_500_100, None) == {"elapsed_ms": 2.5, "completed": False}
     assert _model_timing(100, 2_500_100, {
@@ -2387,12 +2401,22 @@ async def _week(
             print(json.dumps({"provider_error": response.status_code}), flush=True)
             return
         await response.aread()
+        start, _ = model_calls[response.request]
+        end = time.monotonic_ns()
+        try:
+            message = OllamaChat._extract_chat_message(
+                response, api_format="ollama", error_cls=ModelDecisionError,
+            )
+        except ModelDecisionError:
+            # Preserve the failed attempt without crediting its inner draft.
+            model_calls[response.request] = (start, _model_timing(start, end, None))
+            responses.append("invalid_response")
+            print(json.dumps({"response": responses[-1]}), flush=True)
+            return
         reply = response.json()
         if transport is None and reply.get("model") != settings.model_name:
             raise ValueError("Unexpected model in the local replay")
-        start, _ = model_calls[response.request]
-        model_calls[response.request] = (start, _model_timing(start, time.monotonic_ns(), reply))
-        message = reply.get("message", {})
+        model_calls[response.request] = (start, _model_timing(start, end, reply))
         responses.append(_response_kind(message))
         calls = []
         for call in message.get("tool_calls", []):
