@@ -5690,7 +5690,9 @@ async def test_cap1188_rejects_stale_replays_and_handles_uint32_wrap(fleet, tmp_
     state.enabled = True
     state.generation = 4
     def cap_payload(cap, good, events):
-        boot = {"imu": {"boot_id": 7}, "side_ranges": {"boot_id": 7}} if sample != "epochless" else {}
+        boot = {} if sample == "epochless" else {
+            "imu": {"boot_id": 7}, "side_ranges": {"boot_id": 7},
+        }
         return {**boot, "extras": {
             "mask": 0, "bumper": False, "bumps": 0, "reed": False, "reed_count": 0,
             "pir": False, "pir_count": 0,
