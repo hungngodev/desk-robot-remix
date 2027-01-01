@@ -1910,9 +1910,13 @@ def _history_variants(request):
         return dict(request, messages=[messages[0], user])
 
     def hinted(name, decoded):
-        names = "|".join(re.escape(word) for word in desk_label_names(name))
-        cue = re.compile(rf"(?<!\w)(?:{names})(?!\w)")
-        return any(cue.search(text) for text in _text_values(decoded))
+        # Exclude a potentially cued pair rather than rewriting its model-visible text.
+        aliases = [set(label.split()) for label in desk_label_names(name)]
+        for text in _text_values(decoded):
+            words = set(re.findall(r"\w+", text))
+            if any(alias <= words for alias in aliases):
+                return True
+        return False
 
     for project in context.get("active_projects", []):
         observation = project.get("observation")
@@ -2771,6 +2775,7 @@ async def test_mismatched_receipt_is_never_offered_as_a_completed_write(payload)
 @pytest.mark.parametrize(("label", "hint"), [
     ("red key", "red  key"), ("red key", "red\nkey"),
     ("red key", "RED KEY"), ("blue block", "blue cube"), ("yellow candy", "yellow candies"),
+    ("red key", "key that is red"), ("blue block", "cube painted blue"),
 ])
 def test_history_comparison_excludes_other_mentions_without_changing_the_prompt(label, hint):
     project = {
@@ -2900,8 +2905,10 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     observation = project.pop("observation")
     assert wire(with_context()) == wire(absent)
     project["observation"] = dict(observation, label=label)
-    project["title"] = f"Find the {label}"
-    assert _history_variants(with_context()) is None
+    color, noun = label.split()
+    for hint in (label, f"{noun} that is {color}"):
+        project["title"] = f"Find the {hint}"
+        assert _history_variants(with_context()) is None
 
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     revisit = next(row for row in rows if row.get("day") == 5)
