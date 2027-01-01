@@ -721,7 +721,7 @@ async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, re
             retry = await measure(session, "original")
             assert await measure(session, "fresh") == full
     with capsys.disabled():
-        print("B3 Recall retry: reopen, decisions/receipts/syntheses/play commands", reopen, retry[1])
+        print("B3 Recall retry: reopen, model/receipt/TTS/play", reopen, retry[1])
     assert retry == ("", (0, 0, 0, 0))
 
 
