@@ -677,7 +677,8 @@ async def _durable_turn_session(tmp_path, auth, planner):
 
 
 @pytest.mark.parametrize("reopen", [False, True], ids=["retained", "reopen"])
-async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, reopen):
+@pytest.mark.parametrize("failed", [False, True], ids=["complete", "failed-answer"])
+async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, reopen, failed):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     auth = {"Authorization": f"Bearer {token}"}
@@ -691,17 +692,23 @@ async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, re
         row, = context["tool_results"]
         assert row["ok"] and row["data"]["episodes"][0]["summary"] == answer
         receipts.append(row["name"])
+        if failed and len(receipts) == 1:
+            return httpx.Response(503)
         return _decision("speak", answer)
 
-    async def measure(session, event):
+    async def measure(session, event, *, unavailable=False):
         _, _, ask, calls, audio, _, commands = session
 
         def counts():
             return len(calls), len(receipts), len(audio), sum(c["op"] == "play" for c in commands)
 
         before = counts()
-        result = (await ask(event, question)).raise_for_status().json()
+        response = await ask(event, question)
         delta = tuple(b - a for a, b in zip(before, counts(), strict=True))
+        if unavailable:
+            assert response.status_code == 503, response.text
+            return None, delta
+        result = response.raise_for_status().json()
         if not result["text"]:
             assert result["action"] == "silence" and not result["tool_results"]
         return result["text"] or "", delta
@@ -711,7 +718,8 @@ async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, re
             _ROBOT, "lantern-note", answer, kind="object", source_robot=_ROBOT, witnessed=True,
         )
         full = (answer, (2, 1, 1, 1))
-        assert await measure(session, "original") == full
+        initial = await measure(session, "original", unavailable=failed)
+        assert initial == ((None, (2, 1, 0, 0)) if failed else full)
         if not reopen:
             retry = await measure(session, "original")
             assert await measure(session, "fresh") == full
@@ -721,8 +729,8 @@ async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, re
             retry = await measure(session, "original")
             assert await measure(session, "fresh") == full
     with capsys.disabled():
-        print("B3 Recall retry: reopen, model/receipt/TTS/play", reopen, retry[1])
-    assert retry == ("", (0, 0, 0, 0))
+        print("B3 Recall retry: reopen/failed, model/receipt/TTS/play", reopen, failed, retry[1])
+    assert retry == (full if failed else ("", (0, 0, 0, 0)))
 
 
 @pytest.mark.parametrize("edit", [
