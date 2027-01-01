@@ -1778,7 +1778,13 @@ async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
         assert reply["text"] == "Let's play."
         confirmed = speaker.last_playback_confirmed_for(rid, utterance_id=utterance)
         retained = {"role": "assistant", "content": invitation} in reply.get("prior_dialogue", [])
-        assert (confirmed, retained) == (order != "late", order != "late")
+        await asyncio.wait_for(rt.memory_admission.drain(), 3)
+        rows = rt.memory.list_outcomes(rid)
+        first_rows = [r.outcome for r in rows if r.event_id == f"mac_{voice.owner}_1"]
+        next_rows = [r.outcome for r in rows if r.event_id == f"mac_{voice.owner}_2"]
+        expected = order != "late"
+        observed = confirmed, retained, first_rows.count("spoken_confirmed"), next_rows
+        assert observed == (expected, expected, int(expected), ["silence"]), (order, first_rows)
 
 
 @pytest.mark.parametrize("hidden", [True, False])
