@@ -2871,7 +2871,9 @@ async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, 
         generation = state.generation
 
         async def action(**payload):
-            response = await client.post(f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=payload)
+            response = await client.post(
+                f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=payload,
+            )
             response.raise_for_status()
 
         async def observe(ms):
@@ -2887,7 +2889,9 @@ async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, 
         # Drive the production observer directly, without a concurrent polling loop.
         state.enabled = True
         try:
-            await action(action="set_dock_state", seated=True, contact=True, charging_current_ma=450)
+            await action(
+                action="set_dock_state", seated=True, contact=True, charging_current_ma=450,
+            )
             seated, initial = await observe(10_000)
             assert seated["dock"]["seq"] > 31
             assert initial["dock_seated"] and initial["dock_motion_inhibited"]
@@ -2895,7 +2899,9 @@ async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, 
             if change == "reset":
                 await action(action="reset")
             else:
-                await action(action="set_dock_state", seated=False, contact=False, charging_current_ma=0)
+                await action(
+                    action="set_dock_state", seated=False, contact=False, charging_current_ma=0,
+                )
 
             readings = []
             for _ in range(3):
@@ -2903,8 +2909,11 @@ async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, 
                 assert packet["force"]["boot_id"] == seated["force"]["boot_id"]
                 pins = ("left_seated", "right_seated", "input_good", "charge_indicated")
                 assert not any(packet["dock"][p] for p in pins)
-                readings.append((packet["dock"]["seq"], view["dock_seated"], view["dock_motion_inhibited"]))
-            assert [r[2] for r in readings] == [True, True, False], (seated["dock"]["seq"], readings)
+                readings.append((
+                    packet["dock"]["seq"], view["dock_seated"], view["dock_motion_inhibited"],
+                ))
+            trace = seated["dock"]["seq"], readings
+            assert [r[2] for r in readings] == [True, True, False], trace
             assert all(r[1] is False for r in readings) and not rt.coordinator.dock_inhibited(rid)
         finally:
             state.enabled = False
