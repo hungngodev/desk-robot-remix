@@ -20,7 +20,7 @@ flowchart TD
   T -->|fresh generation-tagged result| PB
   D -->|reply + mood| H["Head (XIAO Sense)\nOLED + ExpressionStyle (NVS dr_expr) • MAX98357A • optional RGB mood LED"]
   H -->|sent • playback_completed_seq • interrupted| PB
-  T -->|bounded navigate proposal| K["Coordinator.navigate (pickup_authorized=False)"]
+  T -->|bounded navigate proposal| K["Coordinator.approach → navigate (pickup_authorized=False)"]
   K -->|bounded step| W["WROOM32 safety guard + latch"]
   PB -->|metadata only, 7 days| O["Brief outcome log"]
   U["Human speech / kVadOnset"] -->|P1 preempt + listening eyes| H
@@ -175,7 +175,7 @@ Deleting an older shared memory that backs a reminder excludes disputed evidence
 | `express` | Write (serial) | Send `/api/face` mood cue and optionally push compact `ExpressionStyle` via `POST /api/expression_style` (NVS `dr_expr`; head owns offline blink/listening/gaze). |
 | `remind` | Write (serial) | Full CRUD (`create`/`update`/`cancel`/`list`) for standing intents (`scope: private|shared`, directed requests only; Q10 Mac confirmation for unverified later edits/cancels; Q11 neutral cue for bystander). |
 | `idea` | Write (serial) | `save`/`revisit`/`retire` short-lived privacy-scoped ideas (zero obligation or motion authority). |
-| `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.navigate()` once. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
+| `approach` | Write (serial) | The tool passes the target and step budget to `Coordinator.approach()`, which checks the current turn and authorizes one job before calling `navigate()`. The coordinator owns localization, planning, movement and cancellation. A queued job retains `pickup_authorized=False` and `verified_motion=False`. |
 
 Every await preserves `robot_id`, `turn_generation`, `consent_revision`, and `call_id`. Read-only tools (`look`, `inspect`, `recall`) run concurrently; write tools execute serially and stop immediately if `turn_generation` advances.
 
