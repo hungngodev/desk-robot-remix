@@ -30,12 +30,24 @@ async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, att
     token, _ = _set_env_tokens(monkeypatch)
     offers = []
     outcomes = []
+    diagnostic = {}
+    original = None
+    state = None
 
     def model(request):
+        nonlocal original
         body = json.loads(request.content)
         index = len(offers)
         choices = {tool["function"]["name"] for tool in body["tools"]}
         offers.append(choices)
+        if steps == ("look", "inspect") and index in (1, 2):
+            completed = state["completed_looks"]
+            if index == 1:
+                original = completed["desk_view"]
+            # Read the original grant without restoring it or changing the clock.
+            diagnostic["before" if index == 1 else "after"] = (
+                original.permitted(), original.label, "desk_view" in completed,
+            )
         if index < len(steps):
             assert steps[index] in choices
             if steps[index] == "look":
@@ -70,6 +82,15 @@ async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, att
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
         rt.memory.create_project(_ROBOT, "Find changes")
+        if steps == ("look", "inspect"):
+            build = rt.pet._build_active_tool_registry
+
+            def capture(*args, **kwargs):
+                nonlocal state
+                state = kwargs["state_bag"]
+                return build(*args, **kwargs)
+
+            monkeypatch.setattr(rt.pet, "_build_active_tool_registry", capture)
         if rounds is not None:
             # Diagnostic control only: offer equal rounds, never extend the deadline.
             run = rt.pet.run_brain_turn
@@ -82,7 +103,9 @@ async def test_private_edit_after_look(tmp_path, monkeypatch, steps, rounds, att
         game, = await projects()
         assert not rt.conversation.speaker.spoken
         assert "idea" in offers[len(steps)], (offers, game["revision"])
-        assert len(outcomes) == 1 and outcomes[0][0], (steps, outcomes, game["revision"])
+        assert len(outcomes) == 1 and outcomes[0][0], (
+            diagnostic, steps, outcomes, game["revision"],
+        )
         assert game["revision"] == 2
         assert game["observed_label"] == ("red key" if attach else None)
         assert game["next_experiment"] == "Compare with yesterday"
