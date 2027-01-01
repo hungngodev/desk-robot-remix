@@ -55,6 +55,9 @@ def advance_sample_time(monkeypatch):
         "expired-limitation",
         "contradiction",
         "physical-claim",
+        "fresh-pickup",
+        "fresh-denied-pickup",
+        "fresh-unrelated-negation",
         "mixed-quantity",
         "short-utterance",
         "priority-lower",
@@ -83,6 +86,11 @@ async def test_actual_directed_battery_expiry_reply(
         "explicit-wrong": "The battery is at 12 percent.",
         "contradiction": "The battery is at 12 percent.",
         "physical-claim": "The battery is at 82 percent. I picked up your keys.",
+        "fresh-pickup": "The battery is at 82 percent and I picked up your keys.",
+        "fresh-denied-pickup": "The battery is at 82 percent and I did not pick up your keys.",
+        "fresh-unrelated-negation": (
+            "The battery is not empty at 82 percent and I picked up your keys."
+        ),
         "mixed-quantity": "Battery is at 82 percent and humidity is 44 percent.",
         "short-utterance": "Battery 82%.",
         "replacement-current": "The battery is at 54 percent.",
@@ -257,6 +265,7 @@ async def test_actual_directed_battery_expiry_reply(
             current = case in {
                 "current-number", "face-expired", "replacement-current",
                 "brief-current", "brief-wrong", "explicit-wrong",
+                "fresh-pickup", "fresh-denied-pickup", "fresh-unrelated-negation",
             }
             if not current:
                 advance_sample_time(0.56)
@@ -279,7 +288,15 @@ async def test_actual_directed_battery_expiry_reply(
                     "brief-expired": ["No current battery reading."],
                 }.get(case, [])
                 assert played == expected, (result["text"], synths, clips, played)
-            if case in {"current-number", "replacement-current", "brief-current"}:
+            if case.startswith("fresh-"):
+                assert not rt.coordinator.jobs
+                played = [row["text"] for row in rt.conversation.speaker.spoken]
+                assert played == ([text] if case == "fresh-denied-pickup" else []), (
+                    result["text"], synths, clips, played,
+                )
+            if case in {
+                "current-number", "replacement-current", "brief-current", "fresh-denied-pickup",
+            }:
                 assert result["text"] == text and len(clips) == len(synths) == 1
                 assert clips[0][1] < 0.5
             elif case == "expired-limitation":
