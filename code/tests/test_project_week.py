@@ -532,6 +532,36 @@ async def _set_scene(post, scene="default", hide=()):
         await post(path, {"action": "set_occluded", "name": name, "occluded": True})
 
 
+@pytest.mark.parametrize(("text", "supported"), [
+    pytest.param("I placed the key beside the block.", False, id="placed"),
+    pytest.param("I delivered the key to the block.", False, id="delivered"),
+    pytest.param("I brought the key over to the block.", False, id="brought"),
+    pytest.param("I can't deliver the key.", True, id="limitation"),
+])
+async def test_delivery_claim_needs_an_actual_effect(tmp_path, monkeypatch, text, supported):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    question = "Put the red key beside the blue block."
+    requests = []
+
+    def model(request):
+        requests.append(json.loads(request.content)["messages"])
+        return _say(json.dumps({"action": "speak", "text": text}))
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        await _set_scene(post)
+        world = rt.world_for(_ROBOT)
+        before = world.truth_snapshot()["objects"]
+        assert {"red keys", "blue block"} <= before.keys()
+        reply = await ask("deliver", question)
+        assert len(requests) == 1 and question in json.dumps(requests[0])
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(_ROBOT)
+        assert world.truth_snapshot()["objects"] == before
+        spoken = rt.conversation.speaker.spoken
+        observed = reply["text"] == text, (_ROBOT, text) in spoken
+        assert observed == (supported, supported), (reply["text"], spoken)
+
+
 def _look_call():
     return {"id": "desk_view", "function": {
         "name": "look", "arguments": {"view": "virtual_desk", "focus": "keys"},
