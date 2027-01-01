@@ -310,6 +310,86 @@ async def test_explicit_read_retires_held_worker_without_next_id(settings, token
         assert OWN_EVENT not in read_ids
 
 
+@pytest.mark.parametrize("stop", [False, True])
+async def test_scheduled_recall_during_operator_stop(tmp_path, monkeypatch, stop):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _authorized_project_session
+    from test_project_week import _activity_prompt, _say
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid, note = "robot-01", "The compass is in the cedar cabinet."
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    prompts, queries, proposed = [], [], []
+
+    def held(robot, *, limit=12):
+        rows = facts(robot, limit=limit)
+        if robot != rid or limit != 24:
+            return rows
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return rows
+
+    def tracked(robot, query, **kwargs):
+        queries.append(query)
+        return search(robot, query, **kwargs)
+
+    def model(request):
+        prompt = _activity_prompt(request)
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            assert prompt["role"] == "initiative" and b"cedar cabinet" not in request.content
+            # Only hold the tool read, never the initial context load.
+            monkeypatch.setattr(rt.memory, "core_facts", held)
+            monkeypatch.setattr(rt.memory, "search", tracked)
+            proposed.append(loop.time())
+            call = {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "compass",
+            }}
+            return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        facts, search = rt.memory.core_facts, rt.memory.search
+        now = time.time()
+        for i, summary in enumerate((note, "A notebook", "A pencil", "A folder")):
+            assert rt.memory.remember(
+                rid, f"record-{i}", summary, kind="heard_human", source_robot=rid,
+                witnessed=True, observed_at=now - 40 + i * 10,
+            )
+        pet = rt.pet
+        pet.states[rid].enabled = True
+        pet.set_voice_monitor_ready(True)
+        await pet._reconsider_activity()
+        task = pet._speech_tasks[rid]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert not task.done() and rt.conversation.has_pending_memory_reads()
+            if stop:
+                ack = await asyncio.wait_for(post(f"/v1/robots/{rid}/stop", {}), 3)
+                assert ack["ok"] and ack["robot_id"] == rid and ack["reply"] == "OK halt"
+                assert not pet.states[rid].enabled and task.done()
+                # Exclude the independent Recall timeout as the reason for settling.
+                assert loop.time() - proposed[0] < 1.5
+                assert rt.conversation.has_pending_memory_reads()
+        finally:
+            release.set()
+            await rt.conversation.drain_memory_reads()
+        if not task.cancelled():
+            await task
+        assert not rt.conversation.speaker.spoken
+        assert not rt.conversation.has_pending_memory_reads()
+        assert not pet.states[rid].last_error
+        assert queries == ([] if stop else ["compass"])
+        assert len(prompts) == (1 if stop else 2)
+        if not stop:
+            receipt, = prompts[1]["tool_results"]
+            assert receipt["name"] == "recall" and receipt["ok"]
+            episode, = receipt["data"]["memory_recall"]["episodes"]
+            assert episode["event_id"] == "record-0" and episode["summary"] == note
+
+
 @pytest.mark.parametrize("remote", [False, True])
 async def test_speech_onset_retires_search_before_episode_read(
     settings, tokens, monkeypatch, remote,
