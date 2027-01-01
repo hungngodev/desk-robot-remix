@@ -515,6 +515,9 @@ async def test_recall_after_deleting_an_older_location(settings, tokens, query):
 async def test_location_support_across_query_wording(
     settings, tokens, tmp_path, capsys, remove_old,
 ):
+    from unittest.mock import patch
+
+    from desk_robot import memory
     from desk_robot.memory import voice_recall_scope
     from test_project_week import _copy_store
 
@@ -551,20 +554,55 @@ async def test_location_support_across_query_wording(
     ):
         assert voice_recall_scope(query) == (None, None, query)
         ranks, counts = {}, {}
-        for arm in ("candidates", "receipt"):
+        question = f"Where did you last see the {query}?"
+        for arm in ("candidates", "receipt", "voice-short", "voice-full"):
             cfg = _copy_store(settings, tmp_path / f"{label}-{arm}")
+            if arm.startswith("voice-"):
+                cfg.voice_memory_tools_enabled = True
             async with AsyncExitStack() as stack:
                 rt, client = await _open_runtime(stack, cfg)
                 assert rt.memory.get_episode(rid, "current").summary == samples["current"]
                 assert (rt.memory.get_episode(rid, "old") is None) == remove_old
                 if arm == "candidates":
-                    hits = rt.memory.search(rid, query, limit=12, own_only=True)
+                    rank = memory._rank_search_rows
+                    with patch.object(memory, "_rank_search_rows", wraps=rank) as observed:
+                        hits = rt.memory.search(rid, query, limit=12, own_only=True)
+                    observed.assert_called_once()
+                    args, options = observed.call_args
+                    rows = args[1]
+                    counts["matched"] = len(rows)
+                    incoming = {row[0] for row in rows}
+                    counts["present"] = [key in incoming for key in samples]
+                    assert not remove_old or "old" not in incoming
+                    # Replay the original snapshot and timestamp, before diversity and the cap.
+                    full = rank(*args, **{**options, "limit": len(rows)})
+                    order = [m.event_id for m in full]
+                    ranks["uncapped"] = [
+                        order.index(k) + 1 if k in order else None for k in samples
+                    ]
+                    assert not remove_old or "old" not in order
                     ids = [m.event_id for m in hits]
+                elif arm.startswith("voice-"):
+                    phrase = query if arm == "voice-short" else question
+                    response = await client.get(
+                        f"/v1/pet/{rid}/voice-context", headers=auth, params={"query": phrase},
+                    )
+                    data = response.raise_for_status().json()
+                    assert data["retrieval"] == "topic" and data["no_new_motion_permission"]
+                    assert len(data["memories"]) <= 6
+                    ids = []
+                    for row in data["memories"]:
+                        assert row["source_robot"] == rid and row["witnessed"]
+                        ids.append(row["event_id"])
+                        if row["event_id"] in samples:
+                            assert row["summary"] == samples[row["event_id"]]
+                    if remove_old:
+                        assert "amber rack" not in json.dumps(data)
                 else:
                     result = await _turn(
                         client, rt, auth, rid, "check-location",
                         {"op": "search", "scope": "memory", "query": query},
-                        text=f"Where did you last see the {query}?",
+                        text=question,
                     )
                     shown = _episodes(*result, search=True)
                     assert len(shown) <= 3
@@ -579,4 +617,5 @@ async def test_location_support_across_query_wording(
         with capsys.disabled():
             print("D2 old/current ranks", remove_old, label, ranks, counts)
         if label == "literal":
-            assert all(current for _, current in ranks.values()), ranks
+            assert ranks["candidates"][1] and ranks["receipt"][1], ranks
+            assert ranks["voice-short"][1], ranks
