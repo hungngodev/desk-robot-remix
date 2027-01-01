@@ -3241,6 +3241,29 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
 
 
+async def test_no_owner_week_can_end_without_a_project(tmp_path, monkeypatch, capsys):
+    replies = iter([_invite("Want to try a puzzle?")] + [
+        _say('{"action":"silence","text":"","tool_calls":[]}') for _ in range(6)
+    ])
+
+    def model(request):
+        assert not _activity_prompt(request).get("active_projects")
+        return next(replies)
+
+    result = await _week(tmp_path, monkeypatch, httpx.MockTransport(model), owner=False)
+    assert result == (None, "no_project", [1], [])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    days = [row for row in rows if "day" in row]
+    assert [row["day"] for row in days] == list(range(1, 8))
+    assert all(row["requests"] == 1 and not row["projects"] for row in days)
+    report = rows[-1]
+    assert report["project_origin"] == "no_project" and report["reopened_projects"] == 0
+    assert report["spoke_days"] == [1] and report["silent_without_tools_days"] == list(range(2, 8))
+    assert not any(report[k] for k in (
+        "private_work_days", "look_days", "recorded_days", "confirmed_recheck_days", "deferred",
+    ))
+
+
 @pytest.mark.parametrize("lab,scenario", [
     pytest.param(False, "baseline", id="False"),
     pytest.param(True, "baseline", id="True"),
