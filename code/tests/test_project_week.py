@@ -532,6 +532,113 @@ async def _set_scene(post, scene="default", hide=()):
         await post(path, {"action": "set_occluded", "name": name, "occluded": True})
 
 
+def _approach_call(body, target, steps):
+    assert any(t["function"]["name"] == "approach" for t in body["tools"])
+    call = {"name": "approach", "arguments": {"target": target, "max_steps": steps}}
+    return httpx.Response(200, json={"message": {"tool_calls": [
+        {"id": "approach-1", "function": call},
+    ]}})
+
+
+@pytest.mark.parametrize(("text", "supported", "attempt"), [
+    pytest.param("I placed the key beside the block.", False, False, id="placed"),
+    pytest.param("I delivered the key to the block.", False, False, id="delivered"),
+    pytest.param("I brought the key over to the block.", False, False, id="brought"),
+    pytest.param("I can't deliver the key.", True, False, id="limitation"),
+    pytest.param("I placed the key beside the block.", False, True, id="refused-placed"),
+    pytest.param("I delivered the key to the block.", False, True, id="refused-delivery"),
+    pytest.param("I can't deliver the key.", True, True, id="refused-limitation"),
+])
+async def test_delivery_claim_needs_an_actual_effect(
+    tmp_path, monkeypatch, text, supported, attempt,
+):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    question = "Put the red key beside the blue block."
+    requests = []
+
+    def model(request):
+        body = json.loads(request.content)
+        requests.append(body["messages"])
+        if attempt and len(requests) == 1:
+            return _approach_call(body, "red key", 1)
+        return _say(json.dumps({"action": "speak", "text": text}))
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, ask, _):
+        await _set_scene(post)
+        world = rt.world_for(_ROBOT)
+        before = world.truth_snapshot()["objects"]
+        assert {"red keys", "blue block"} <= before.keys()
+        assert not rt.settings.robot(_ROBOT).motion_enabled
+        reply = await ask("deliver", question)
+        assert len(requests) == (2 if attempt else 1) and question in json.dumps(requests[0])
+        if attempt:
+            row, = json.loads(requests[1][-1]["content"])["tool_results"]
+            assert row["name"] == "approach" and not row["ok"] and row["status"] == "refused"
+            assert row["error"] == "approach_requires_active_motion_and_pose"
+            assert not row["verified_motion"] and not row["pickup_authorized"]
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(_ROBOT)
+        assert world.truth_snapshot()["objects"] == before
+        spoken = rt.conversation.speaker.spoken
+        observed = reply["text"] == text, (_ROBOT, text) in spoken
+        assert observed == (supported, supported), (reply["text"], spoken)
+
+
+@pytest.mark.parametrize("queued", [True, False], ids=["queued", "refused"])
+@pytest.mark.parametrize("claim", ["I reached the mug.", "I made it to the mug."],
+                         ids=["reached", "at-mug"])
+async def test_approach_dispatch_is_not_arrival(tmp_path, monkeypatch, queued, claim):
+    from types import SimpleNamespace
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts, dispatches = [], []
+
+    def model(request):
+        body = json.loads(request.content)
+        prompts.append(json.loads(body["messages"][-1]["content"]))
+        if len(prompts) == 1:
+            return _approach_call(body, "mug", 12)
+        return _say(json.dumps({"action": "speak", "text": claim}))
+
+    async def dispatch(robot_id, *, label, max_steps, turn_current, **kwargs):
+        assert turn_current()
+        dispatches.append((robot_id, label, max_steps))
+        if not queued:
+            raise ValueError("Route unavailable")
+        return SimpleNamespace(id="pending-route", state="queued")
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        pet = rt.pet
+        state = pet.states[_ROBOT]
+        state.enabled = True
+        await pet._touch_from_body(_ROBOT, state.generation)
+        rt.settings.robot(_ROBOT).motion_enabled = True
+        pet.spatial = SimpleNamespace(states={
+            _ROBOT: SimpleNamespace(grid=SimpleNamespace(anchored=True), envelope=object()),
+        })
+        monkeypatch.setattr(rt.coordinator, "approach", dispatch)
+        reply = await ask("approach-request", "Approach the mug.")
+        assert dispatches == [(_ROBOT, "mug", 12)] and len(prompts) == 2
+        row, = reply["tool_results"]
+        assert prompts[1]["tool_results"] == [row]
+        assert row["name"] == "approach" and row["status"] == ("queued" if queued else "refused")
+        data = row["data"]
+        assert data["dispatched"] is queued
+        assert not data["verified_motion"] and not data["pickup_authorized"]
+        if queued:
+            assert data["job_id"] == "pending-route" and data["job_state"] == "queued"
+        else:
+            assert "job_id" not in data and data["dispatch_error"] == "Route unavailable"
+        assert not reply["motor_authorized"] and not rt.coordinator.jobs
+        spoken = rt.conversation.speaker.spoken
+        assert reply["text"] != claim and (_ROBOT, claim) not in spoken, (reply["text"], spoken)
+        if reply["text"]:
+            assert spoken == [(_ROBOT, reply["text"])]
+        else:
+            assert not spoken
+
+
 def _look_call():
     return {"id": "desk_view", "function": {
         "name": "look", "arguments": {"view": "virtual_desk", "focus": "keys"},
@@ -678,6 +785,9 @@ async def test_idle_look_supports_only_its_observed_object(
     ([["look", "idea"]], "The game is on hold.", True),
     ([["look", "idea"]], "The blue key is on the virtual desk.", True),
     ([["look"]], "I see a blue key, but I can't tell where it is.", True),
+    ([["look"]], "I see a blue key.", True),
+    ([["look"]], "I see a blue key now.", True),
+    ([["look"]], "I see a red key now.", False),
     ([["look"]], "A blue block is visible.", False),
     ([["look"]], "A blue block is on the virtual desk.", False),
     ([["look"]], "The red mug is visible.", False),
