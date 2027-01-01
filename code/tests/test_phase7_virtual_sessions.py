@@ -2646,7 +2646,8 @@ async def test_queued_approach_keeps_look_authority_across_own_motion(tmp_path, 
 
 
 @pytest.mark.parametrize("source", ["virtual_desk", "webcam"])
-async def test_reset_retires_decoded_onboard_frame(tmp_path, monkeypatch, source):
+@pytest.mark.parametrize("stage", ["inflight", "installed", "ordinary-hide"])
+async def test_reset_retires_decoded_onboard_frame(tmp_path, monkeypatch, source, stage):
     from desk_robot import pet_camera
 
     _set_env_tokens(monkeypatch)
@@ -2681,16 +2682,32 @@ async def test_reset_retires_decoded_onboard_frame(tmp_path, monkeypatch, source
         monkeypatch.setattr(pet_camera, "asyncio", SimpleNamespace(
             sleep=end_cycle, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
         ))
-        accepted = Mock(wraps=state.gate.observe_reduced)
+        observe = state.gate.observe_reduced
+        baselines = []
+
+        def accept(jpeg, gray):
+            baselines.append(state.gate._pixel_baseline)
+            return observe(jpeg, gray)
+
+        accepted = Mock(side_effect=accept)
         monkeypatch.setattr(state.gate, "observe_reduced", accepted)
         monkeypatch.setattr(state.gate, "_reduced", hold)
+        if stage != "inflight":
+            release.set()
         state.enabled = True
         task = asyncio.create_task(rt.pet._observe(rid, generation))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
-            response = await client.post(f"/ui/api/pet/{rid}/desk/action", headers=csrf, json={
-                "action": "reset", "scene": "red_tape_blue_keys",
-            })
+            if stage != "inflight":
+                await asyncio.wait_for(task, 3)
+                assert state.last_error is None and baselines == [None]
+                assert state.gate._pixel_baseline == decoded[0]
+            action = {"action": "reset", "scene": "red_tape_blue_keys"}
+            if stage == "ordinary-hide":
+                action = {"action": "set_occluded", "name": "red keys", "occluded": True}
+            response = await client.post(
+                f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=action,
+            )
             assert response.raise_for_status().json()["pet_generation"] == generation
             assert media.desk_view_revision(rid) > revision and rt.pet.heads[rid] is head
             if source == "webcam":
@@ -2701,11 +2718,15 @@ async def test_reset_retires_decoded_onboard_frame(tmp_path, monkeypatch, source
         assert state.last_error is None and len(decoded) == 1
         fresh = await head.snapshot()
         assert decoded[0] != reduce_frame(fresh)
-        assert accepted.call_count == 0, (source, state.stale_camera_events)
+        assert accepted.call_count == int(stage != "inflight"), (source, state.stale_camera_events)
+        accepted.reset_mock()
         state.enabled = True
         await asyncio.wait_for(rt.pet._observe(rid, generation), 3)
         assert state.last_error is None and accepted.call_count == 1
         assert accepted.call_args.args[1] == reduce_frame(fresh)
+        expected = decoded[0] if stage == "ordinary-hide" else None
+        assert (baselines[-1] is None) == (expected is None), (stage, source)
+        assert baselines[-1] == expected
 
 
 async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision(
