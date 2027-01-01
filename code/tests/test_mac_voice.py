@@ -830,7 +830,10 @@ threading.Event().wait(12)
                 await asyncio.gather(reader, return_exceptions=True)
 
 
-async def test_reader_failure_closes_input_and_keeps_typed_pet_available(tmp_path, monkeypatch):
+@pytest.mark.parametrize("followup_channel", ["typed", "voice"])
+async def test_reader_failure_closes_input_and_keeps_typed_pet_available(
+    tmp_path, monkeypatch, followup_channel,
+):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
@@ -844,11 +847,13 @@ sys.stdin.read()
 """
     prompts = []
     answer = "How about Moon Garden?"
+    reason = "It sounds peaceful."
 
     async def planner(request):
         messages = json.loads(request.content)["messages"]
         prompts.append(json.loads(messages[-1]["content"]))
-        return httpx.Response(200, json={"message": {"content": answer}})
+        reply = reason if followup_channel == "voice" and len(prompts) == 2 else answer
+        return httpx.Response(200, json={"message": {"content": reply}})
 
     async with (
         _open_app(app) as (rt, client),
@@ -877,12 +882,39 @@ sys.stdin.read()
         page = await client.get("/ui")
         headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
         question = "Suggest a name for my puzzle."
-        for text in (question, "Why that name?"):
+        typed = [question] if followup_channel == "voice" else [question, "Why that name?"]
+        for text in typed:
             response = await client.post(
                 "/ui/api/pet/robot-01/turn", headers=headers, json={"text": text},
             )
             assert response.status_code == 200 and response.json()["text"] == answer
         assert not rt.conversation.speaker.spoken
+        if followup_channel == "voice":
+            clips = asyncio.Queue()
+
+            def send(command):
+                if command["op"] == "play":
+                    clips.put_nowait(command["id"])
+
+            fresh = MacVoice(rt, send)
+            fresh.attach()
+            try:
+                await _menu_ack(fresh, True)
+                epoch = fresh.media.status(fresh.rid)["mic_epoch"]
+                await fresh.event(dict(event="onset", epoch=epoch, phrase=1))
+                await fresh.event(dict(event="words", epoch=epoch, phrase=1, text="Why that name?"))
+                key = await asyncio.wait_for(clips.get(), 3)
+                speaker = rt.conversation.speaker
+                receipt = speaker.last_playback_receipt_for(fresh.rid)
+                assert receipt.status == "transmitted" and not receipt.confirmed
+                await fresh.event(dict(event="ended", id=key, played=True))
+                await asyncio.wait_for(fresh.turn, 3)
+                assert speaker.last_playback_confirmed_for(
+                    fresh.rid, utterance_id=receipt.utterance_id,
+                )
+                assert [row["text"] for row in speaker.spoken] == [reason]
+            finally:
+                await fresh.close()
         first, followup = prompts
         assert first["text"] == question and followup["text"] == "Why that name?"
         assert followup["prior_dialogue"] == [
