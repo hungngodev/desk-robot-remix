@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from desk_robot.memory import MemoryStore
+from desk_robot.memory import MemoryStore, ProjectRevisionConflict
 from desk_robot.pet_brain import _load_local_active_projects
 from desk_robot.proactive_brain import ActiveToolRegistry
 from test_memory_retention_status import record
@@ -144,3 +144,34 @@ async def test_project_edit_after_lost_answer(tmp_path, monkeypatch, boundary):
         await ask("fresh", old)
         final, = await projects()
         assert (final["id"], final["revision"], final["next_experiment"]) == (chart.id, 4, old)
+
+
+def test_reopened_project_edit_requires_current_continuation(tmp_path):
+    rid = "robot-01"
+    store = MemoryStore(tmp_path, [rid])
+    chart = store.create_project(rid, "Moon chart")
+    old = "Sketch the craters."
+    first = store.update_project(
+        rid, chart.id, chart.revision, source_event_id="original", next_experiment=old,
+    )
+    assert first.revision == 2 and store.event_replay_fenced(rid, "original")
+    with pytest.raises(ProjectRevisionConflict, match="already applied"):
+        store.update_project(rid, chart.id, 2, source_event_id="original", summary="Review sketch")
+    assert store.get_project(rid, chart.id) == first
+    continued = store.update_project(
+        rid, chart.id, 2, source_event_id="original", summary="Review sketch",
+        previous_edit_revision=first.revision,
+    )
+    assert (continued.revision, continued.summary) == (3, "Review sketch")
+    corrected = store.update_project(rid, chart.id, 3, next_experiment="Track the phases.")
+    store = MemoryStore(tmp_path, [rid])
+    assert store.get_project(rid, chart.id) == corrected and corrected.revision == 4
+    for prior in (None, continued.revision):
+        with pytest.raises(ProjectRevisionConflict, match="already applied"):
+            store.update_project(
+                rid, chart.id, 4, source_event_id="original",
+                previous_edit_revision=prior, next_experiment=old,
+            )
+        assert store.get_project(rid, chart.id) == corrected
+    fresh = store.update_project(rid, chart.id, 4, source_event_id="fresh", next_experiment=old)
+    assert (fresh.revision, fresh.next_experiment) == (5, old)
