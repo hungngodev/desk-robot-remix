@@ -676,6 +676,55 @@ async def _durable_turn_session(tmp_path, auth, planner):
             await voice.close()
 
 
+@pytest.mark.parametrize("reopen", [False, True], ids=["retained", "reopen"])
+async def test_completed_recall_retry_boundary(tmp_path, monkeypatch, capsys, reopen):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    question = "Where did I leave the lantern?"
+    answer = "The lantern is on the east shelf."
+    receipts = []
+
+    async def planner(context):
+        if not context.get("tool_results"):
+            return _tools(_call("notes", "recall", op="read", event_ids=["lantern-note"]))
+        row, = context["tool_results"]
+        assert row["ok"] and row["data"]["episodes"][0]["summary"] == answer
+        receipts.append(row["name"])
+        return _decision("speak", answer)
+
+    async def measure(session, event):
+        _, _, ask, calls, audio, _, commands = session
+
+        def counts():
+            return len(calls), len(receipts), len(audio), sum(c["op"] == "play" for c in commands)
+
+        before = counts()
+        result = (await ask(event, question)).raise_for_status().json()
+        delta = tuple(b - a for a, b in zip(before, counts(), strict=True))
+        if not result["text"]:
+            assert result["action"] == "silence" and not result["tool_results"]
+        return result["text"] or "", delta
+
+    async with _durable_turn_session(tmp_path, auth, planner) as session:
+        assert session[0].memory.remember(
+            _ROBOT, "lantern-note", answer, kind="object", source_robot=_ROBOT, witnessed=True,
+        )
+        full = (answer, (2, 1, 1, 1))
+        assert await measure(session, "original") == full
+        if not reopen:
+            retry = await measure(session, "original")
+            assert await measure(session, "fresh") == full
+    if reopen:
+        async with _durable_turn_session(tmp_path, auth, planner) as session:
+            assert session[0].memory.get_episode(_ROBOT, "lantern-note").summary == answer
+            retry = await measure(session, "original")
+            assert await measure(session, "fresh") == full
+    with capsys.disabled():
+        print("B3 Recall retry: reopen, decisions/receipts/syntheses/play commands", reopen, retry[1])
+    assert retry == ("", (0, 0, 0, 0))
+
+
 @pytest.mark.parametrize("edit", [
     "unchanged", "other", "correct", "read", "delete", "after", "core", "other_core",
 ])
