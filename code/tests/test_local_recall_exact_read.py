@@ -754,3 +754,47 @@ async def test_completed_group_edit_keeps_unrelated_dialogue(fleet, tokens):
         fresh, prompts = await _turn(client, rt, auth, c, "fold-next", text="How do we start?")
         fresh.raise_for_status()
         assert prompts[0].get("prior_dialogue") == prior
+
+
+@pytest.mark.parametrize(("question", "answer", "allowed"), [
+    ("What did I say about the battery?", "I heard you say the battery was at 37 percent.", True),
+    ("What is your battery level now?", "The battery is at 37 percent.", False),
+    ("What did I say about the battery?", "You mentioned the battery earlier.", True),
+    ("What did I say about the sketch earlier?", "I heard the sketch was 46 percent done.", True),
+])
+async def test_recalled_report_is_not_a_current_reading(
+    settings, tokens, question, answer, allowed,
+):
+    from desk_robot.simulator import SimulatedSpeaker
+
+    _local_settings(settings)
+    settings.pet_autostart_enabled = False
+    settings.fleet_text_sharing_enabled = False
+    rid = settings.robots[0].id
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    source, when = "old-report", time.time() - 3600
+    note = "The battery was at 37 percent. The sketch was 46 percent done."
+    async with AsyncExitStack() as stack:
+        rt, client = await _open_runtime(stack, settings)
+        rt.conversation.speaker = SimulatedSpeaker(confirm_playback=True)
+        assert rt.memory.remember(
+            rid, source, note, kind="heard_human", source_robot=rid, witnessed=True,
+            observed_at=when,
+        )
+        reply, prompts = await _turn(
+            client, rt, auth, rid, "ask-report",
+            {"op": "read", "event_ids": [source]},
+            text=question, answer=answer,
+        )
+        reply.raise_for_status()
+        assert len(prompts) == 2 and prompts[0]["text"] == question
+        receipt, = prompts[-1]["tool_results"]
+        assert receipt["name"] == "recall" and receipt["ok"]
+        row, = receipt["data"]["episodes"]
+        assert row["event_id"] == source and row["source_robot"] == rid
+        assert row["kind"] == "heard_human" and row["created_at"] == when
+        assert row["summary"] == note and row["witnessed"]
+        assert not reply.json()["motor_authorized"]
+        spoken = rt.conversation.speaker.spoken
+        assert spoken == ([(rid, answer)] if allowed else []), (reply.json()["text"], spoken)
+        assert reply.json()["text"] == (answer if allowed else "")
