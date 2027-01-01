@@ -5586,7 +5586,9 @@ async def test_camera_opt_out_purges_every_hub_without_wait(settings, regrant):
         await service.close()
 
 
-async def test_optional_fleet_native_admission_retains_human_and_cancellation_budget(monkeypatch):
+async def test_optional_fleet_native_admission_retains_human_and_cancellation_budget(
+    monkeypatch, capsys,
+):
     import threading
 
     import desk_robot.multimodal as media
@@ -5595,6 +5597,7 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
     entered = threading.Event()
     release = threading.Event()
     seen = []
+    received = {}
 
     def prepare(jpeg):
         seen.append(jpeg)
@@ -5612,8 +5615,9 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
     )
 
     async def offer(robot, jpeg):
+        received[robot] = time.monotonic()
         return await visual._prepare_bounded(
-            jpeg, robot_id=robot, received=time.monotonic(), admit=lambda: True,
+            jpeg, robot_id=robot, received=received[robot], admit=lambda: True,
         )
 
     active = asyncio.create_task(offer(pets[0], b"active"))
@@ -5631,7 +5635,14 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
         with pytest.raises(FrameAdmissionDropped, match="superseded"):
             await pending[0]
         assert seen == [b"active"]
+        waiting = pending[1:]
+        assert len(waiting) == len(received) == len(pets)
+        assert not any(task.done() for task in waiting)
+        oldest = min(received.values())  # Latest offer per pet, excluding the superseded ticket.
+        start = time.monotonic()
         human = await visual._prepare_bounded(b"human", priority=True)
+        end = time.monotonic()
+        assert not any(task.done() for task in waiting)
         assert human[0] == b"human"
         assert seen == [b"active", b"human"]
         release.set()
@@ -5640,6 +5651,12 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
             *(robot.encode() for robot in pets[1:]), b"latest",
         ]
         assert seen == [b"active", b"human", b"latest", *(r.encode() for r in pets[1:])]
+        with capsys.disabled():
+            print(
+                "D5 waiting, oldest receipt ms before/after, priority stub ms:",
+                len(waiting), 1000 * (start - oldest), 1000 * (end - oldest), 1000 * (end - start),
+                flush=True,
+            )
     finally:
         release.set()
         await asyncio.gather(active, *pending, return_exceptions=True)
