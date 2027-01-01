@@ -706,7 +706,8 @@ async def test_location_support_across_query_wording(
         assert not rt.conversation.speaker.spoken
 
 
-async def test_completed_group_edit_keeps_unrelated_dialogue(fleet, tokens):
+@pytest.mark.parametrize("boundary", ["group-start", "owner-edit"])
+async def test_completed_group_edit_keeps_unrelated_dialogue(fleet, tokens, boundary):
     from types import SimpleNamespace
 
     from desk_robot.simulator import SimulatedSpeaker
@@ -730,29 +731,38 @@ async def test_completed_group_edit_keeps_unrelated_dialogue(fleet, tokens):
     async with AsyncExitStack() as stack:
         rt, client = await _open_runtime(stack, fleet)
         agent = rt.conversation
-        agent.chat = SimpleNamespace(reply=reply)
         agent.speaker = SimulatedSpeaker(confirm_playback=True)
         rt.memory.set_core_fact(a, "private_preference", marker)
+        prior = [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+
+        async def independent_turn():
+            first, _ = await _turn(client, rt, auth, c, "fold", text=question, answer=answer)
+            assert first.raise_for_status().json()["text"] == answer
+            assert agent.speaker.spoken[-1] == (c, answer)
+            assert agent.speaker.last_playback_receipt_for(c).confirmed
+            assert agent.histories[c] == prior
+
+        if boundary == "group-start":
+            await independent_turn()
+        agent.chat = SimpleNamespace(reply=reply)
         await agent.run([a, b], "Discuss paper choices", 2)
         assert agent.active is None and marker in str(agent.histories[b])
-        assert agent.speaker.spoken == [(a, marker), (b, "Then we can use cobalt for the sail.")]
+        assert agent.speaker.spoken[-2:] == [
+            (a, marker), (b, "Then we can use cobalt for the sail."),
+        ]
 
-        # Group start replaces history. Establish C's independent pair only afterwards.
-        first, _ = await _turn(client, rt, auth, c, "fold", text=question, answer=answer)
-        assert first.raise_for_status().json()["text"] == answer
-        assert agent.speaker.spoken[-1] == (c, answer)
-        assert agent.speaker.last_playback_receipt_for(c).confirmed
-        prior = [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
-        assert agent.histories[c] == prior and set(agent.histories) == {a, b, c}
-
-        edit = await client.put(
-            f"/v1/pet/{a}/core-memory/private_preference", headers=auth,
-            json={"value": "I prefer green paper."},
-        )
-        assert edit.raise_for_status().json()["changed"]
-        assert not agent.histories.get(a) and not agent.histories.get(b)
+        if boundary == "owner-edit":
+            await independent_turn()
+            assert set(agent.histories) == {a, b, c}
+            edit = await client.put(
+                f"/v1/pet/{a}/core-memory/private_preference", headers=auth,
+                json={"value": "I prefer green paper."},
+            )
+            assert edit.raise_for_status().json()["changed"]
+            assert not agent.histories.get(a) and not agent.histories.get(b)
         fresh, prompts = await _turn(client, rt, auth, c, "fold-next", text="How do we start?")
         fresh.raise_for_status()
+        assert marker not in str(prompts[0])
         assert prompts[0].get("prior_dialogue") == prior
 
 
