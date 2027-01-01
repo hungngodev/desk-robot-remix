@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -24,7 +25,7 @@ REQUEST = "Update my reminder to the revised notebook when red shapes change."
 
 @pytest.mark.parametrize("case", [
     "query-edit", "short-query", "message-edit", "late-create", "before-insert", "unchanged",
-    "same-view", "hidden-view",
+    "same-view", "hidden-view", "same-body", "swap-body",
 ])
 async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monkeypatch, case):
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 40)
@@ -238,6 +239,43 @@ async def test_revised_target_not_eligible_from_old_camera_source(tmp_path, monk
                 assert [(item.id, item.revision) for item in original.matched_intents] == (
                     [] if query_edit or case == "late-create" else [(target_id, 1)]
                 )
+            if case in ("same-body", "swap-body"):
+                admitted, resume = asyncio.Event(), asyncio.Event()
+                session = speaker.session
+                owners = []
+
+                @asynccontextmanager
+                async def held_session(robots):
+                    async with session(robots):
+                        owners.append(asyncio.current_task())
+                        admitted.set()
+                        await asyncio.wait_for(resume.wait(), 6)
+                        yield
+
+                monkeypatch.setattr(speaker, "session", held_session)
+                prior = rt.coordinator.heads[RID]
+                release.set()
+                try:
+                    await asyncio.wait_for(admitted.wait(), 4)
+                    claim = current()
+                    assert claim.state == "claimed" and claim.attempt_id
+                    assert not speaker.spoken
+                    swap = case == "swap-body"
+                    if swap:
+                        await action({"action": "swap_body"})
+                    assert (rt.coordinator.heads[RID] is not prior) is swap
+                finally:
+                    resume.set()
+                owner, = owners
+                assert await asyncio.wait_for(owner, 4) == ([] if swap else [target_id])
+                await wait(settled)
+                row = current()
+                assert row.state == "armed" and row.attempt_id is None  # Two deliveries allowed.
+                assert row.delivery_count == int(not swap)
+                assert speaker.spoken == ([] if swap else [(RID, OLD)])
+                assert rt.memory.witnessed_episode_revision(RID, retained_id) == (summary, 0)
+                assert not rt.coordinator.has_motion_authority(RID)
+                return
             if case == "late-create":
                 assert not rt.memory.list_standing_intents(RID)
                 target_id = await create_target("red shapes", NEW)
