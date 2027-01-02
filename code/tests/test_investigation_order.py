@@ -386,3 +386,84 @@ async def test_newer_abstention_retires_prior_look_before_private_write(tmp_path
         assert edit["name"] == "idea" and not edit["ok"]
         assert edit["project_result"] == "project_observation_unavailable"
     assert MemoryStore(tmp_path / "memory", [_ROBOT]).get_project(_ROBOT, game.id) == game
+
+
+@pytest.mark.parametrize("effect, expected", [
+    ("both", "tool_only"), ("neither", "tool_failed"),
+    ("face", "tool_partial"), ("style", "tool_partial"),
+    ("live", "tool_only"), ("expired", "tool_failed"),
+])
+async def test_private_outcome_tracks_actual_effects(tmp_path, monkeypatch, effect, expected):
+    import time
+
+    from desk_robot.transport import HeadError
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    revisit = effect in {"live", "expired"}
+    style = {"blink_cadence_s": 3.5, "gaze_curiosity": 0.8, "resting_mood": "happy"}
+    prompts = []
+    start = now = time.time()
+
+    async def unavailable(value):
+        raise HeadError("Fixture unavailable")
+
+    def model(request):
+        nonlocal now
+        context = _activity_prompt(request)
+        prompts.append(context)
+        if len(prompts) > 1:
+            quiet = {"function": {"name": "stay_silent", "arguments": {}}}
+            return httpx.Response(200, json={"message": {"tool_calls": [quiet]}})
+        if revisit:
+            card, = context["ideas"]
+            assert card["id"] == idea.id
+            if effect == "expired":
+                now += 301
+            return _native_project_calls([{
+                "op": "revisit", "idea_id": idea.id, "extend_ttl_s": 3600,
+                "reconsider_at": None,
+            }])
+        call = {"name": "express", "arguments": {"mood": "happy", "style_update": style}}
+        return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        head = rt.pet.heads[_ROBOT]
+        original_style = head.expression_style
+        if revisit:
+            monkeypatch.setattr(time, "time", lambda: now)
+            idea = rt.memory.save_idea(
+                _ROBOT, "Compare pencil shadows", ttl_s=300, reconsider_at=start,
+                source_event_id="pencil-note",
+            )
+        else:
+            face_ok, style_ok = effect in {"face", "both"}, effect in {"style", "both"}
+            if not face_ok:
+                monkeypatch.setattr(head, "face_event", unavailable)
+            if not style_ok:
+                monkeypatch.setattr(head, "set_expression_style", unavailable)
+        state = await _opportunity(rt)
+        assert len(prompts) == 2
+        receipt, = prompts[1]["tool_results"]
+        data = receipt["data"]
+        if revisit:
+            live = effect == "live"
+            assert receipt["name"] == "idea" and data["revisited"] is live
+            active = rt.memory.list_active_ideas(_ROBOT)
+            assert bool(active) is live
+            if live:
+                saved, = active
+                assert saved.id == idea.id and saved.expires_at == start + 3600
+                assert saved.reconsider_at is None
+        else:
+            assert receipt["name"] == "express"
+            assert data["sent"] is face_ok and data["style_sent"] is style_ok
+            assert any(event == "mood:happy" for event, _ in head.face_events) is face_ok
+            assert head.expression_style == (style if style_ok else original_style)
+        assert not await projects() and not rt.conversation.speaker.spoken
+        assert state.activity_silences == 0
+        await rt.memory_admission.drain()
+        outcome, = rt.memory.list_outcomes(_ROBOT)
+        assert (state.last_activity_decision, outcome.outcome) == (expected, expected), (
+            effect, receipt["status"], data, state.last_activity_decision, outcome.outcome,
+        )
