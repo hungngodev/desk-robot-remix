@@ -1064,16 +1064,12 @@ async def test_project_selects_one_observed_subject_from_a_survey(
         before = await projects()
         *_, measured = await _measure_activity(rt, desk=False)
         after = await projects()
+        assert not rt.conversation.speaker.spoken
         if choice in {"red key", "blue key"}:
             project, = after
             assert received == [True] and project["observed_label"] == choice
             assert project["revision"] == (1 if new else 2)
             assert project["last_verified_step"] == ""
-        else:
-            assert after == before
-            assert received == [False]
-        assert not rt.conversation.speaker.spoken
-        if choice == "red key":
             if not new:
                 edit, = [row["edit"] for row in measured if "edit" in row]
                 assert edit["observed_label"] == choice
@@ -1081,9 +1077,20 @@ async def test_project_selects_one_observed_subject_from_a_survey(
             actual = _observation_trace({}, measured, prior, after)
             assert actual["stored_observations"] == [["Colors", choice, True]]
             # Both were visible. Only the selected one was recorded by this edit.
-            swapped = dict(after[0], observed_label="blue key")
+            unselected = "blue key" if choice == "red key" else "red key"
+            swapped = dict(after[0], observed_label=unselected)
             other = _observation_trace({}, measured, prior, [swapped])
-            assert other["stored_observations"] == [["Colors", "blue key", False]]
+            assert other["stored_observations"] == [["Colors", unselected, False]]
+            recorded, = [row for row in measured if "selected_label" in row]
+            assert recorded["selected_label"] == choice
+            mismatched = [
+                dict(row, selected_label=unselected) if row is recorded else row for row in measured
+            ]
+            wrong = _observation_trace({}, mismatched, prior, after)
+            assert wrong["stored_observations"] == [["Colors", choice, False]]
+        else:
+            assert after == before
+            assert received == [False]
 
 
 @pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
