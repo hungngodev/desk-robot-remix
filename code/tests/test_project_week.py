@@ -1073,9 +1073,10 @@ async def test_project_selects_one_observed_subject_from_a_survey(
             assert after == before
             assert received == [False]
         assert not rt.conversation.speaker.spoken
-        if not new and choice == "red key":
-            edit, = [row["edit"] for row in measured if "edit" in row]
-            assert edit["observed_label"] == choice
+        if choice == "red key":
+            if not new:
+                edit, = [row["edit"] for row in measured if "edit" in row]
+                assert edit["observed_label"] == choice
             prior = {row["id"]: row for row in before}
             actual = _observation_trace({}, measured, prior, after)
             assert actual["stored_observations"] == [["Colors", choice, True]]
