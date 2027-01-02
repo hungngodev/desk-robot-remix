@@ -48,6 +48,7 @@ async def until(predicate, timeout=3):
         "repeat_optional_voice",
         "vad_held_voice",
         "stop",
+        "stop_lookup",
         "new_topic",
     ],
 )
@@ -127,6 +128,7 @@ async def test_accepted_pending_correction_survives_optional_observation(
                 }
             )
         if "blue mug" in text:
+            assert context.get("active_target") is None and not result
             return decision({"action": "silence", "active_target": "blue mug"})
         assert text == FOLLOWUP, text
         if not result:
@@ -154,13 +156,38 @@ async def test_accepted_pending_correction_survives_optional_observation(
     ):
         rt = app.state.runtime
         ts = rt.pet.turn_states[RID]
+        if lane == "stop_lookup":
+            returned = asyncio.Event()
+            build = rt.pet._build_active_tool_registry
+
+            def gated_build(*args, **kwargs):
+                registry = build(*args, **kwargs)
+                look_handler = registry._handlers["look"]
+
+                async def late_look(call, turn):
+                    data = await look_handler(call, turn)
+                    if turn.source_event_id == "pending-correction":
+                        assert data["visible_matches"] == ["red key"]
+                        held.set()
+                        while not release.is_set():
+                            try:
+                                await release.wait()
+                            except asyncio.CancelledError:
+                                continue  # The observation already completed.
+                        returned.set()
+                    return data
+
+                registry._handlers["look"] = late_look
+                return registry
+
+            monkeypatch.setattr(rt.pet, "_build_active_tool_registry", gated_build)
         rt.conversation.chat.client = rt.conversation.speaker.client = provider
         speaker = rt.conversation.speaker
         voice = MacVoice(rt, sink)
         voice.attach()
         epoch = rt.virtual_media.status(RID)["mic_epoch"]
         await voice.event({"event": "mic", "status": "listening", "epoch": epoch})
-        old = fresh = None
+        old = fresh = duplicate = None
         try:
             (await operator.post(API + "/start")).raise_for_status()
             await until(lambda: rt.pet.states[RID].last_safety_ready is True)
@@ -178,18 +205,49 @@ async def test_accepted_pending_correction_survives_optional_observation(
                 .json()
             )
             assert prior["active_target"] == "red block" and ts.active_target == "red block"
-            old = asyncio.create_task(
-                operator.post(
-                    API + "/turn",
-                    json={
-                        "text": "Not the red block. Red keys instead.",
-                        "event_id": "pending-correction",
-                    },
-                )
-            )
+            correction = {
+                "text": "Not the red block. Red keys instead.",
+                "event_id": "pending-correction",
+            }
+            old = asyncio.create_task(operator.post(API + "/turn", json=correction))
             await asyncio.wait_for(held.wait(), 3)
             assert ts.pending_target == "red keys" and ts.active_target == "red block"
             before = ts.generation
+            if lane == "stop_lookup":
+                # Join the original while its captured pixels are still held. A retry
+                # after settlement alone would exercise only the completed cache.
+                owner = rt.pet._turn_replies[RID].pending["pending-correction"]
+                duplicate = asyncio.create_task(operator.post(API + "/turn", json=correction))
+                await until(lambda: owner.waiter_count == 1 or duplicate.done())
+                assert not duplicate.done() and ts.generation == before
+                page = (await operator.get("/ui")).raise_for_status().text
+                headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page)}
+                stopped = await asyncio.wait_for(
+                    operator.post(f"/ui/api/pet/{RID}/stop", headers=headers), 3,
+                )
+                stopped.raise_for_status()
+                assert not returned.is_set() and ts.generation > before
+                assert ts.pending_target is None
+                release.set()
+                await asyncio.wait_for(returned.wait(), 3)
+                origin = (await asyncio.wait_for(old, 3)).raise_for_status().json()
+                assert origin["action"] == "silence" and not origin["text"]
+                assert not origin["tool_results"]
+                joined = (await asyncio.wait_for(duplicate, 3)).raise_for_status().json()
+                retry = await operator.post(API + "/turn", json=correction)
+                for replay in (joined, retry.raise_for_status().json()):
+                    assert replay["event_id"] == origin["event_id"] == "pending-correction"
+                    assert replay["action"] == "silence" and not replay["text"]
+                    assert not replay["tool_results"] and not replay["tool_calls"]
+                assert [has for _, t, _, has in model_rounds if "Red keys instead" in t] == [False]
+                assert ts.pending_target is None and ts.active_target != "red keys"
+                new_topic = await operator.post(API + "/turn", json={
+                    "text": "Change topic to the blue mug.", "event_id": "fresh-after-stop",
+                })
+                assert new_topic.raise_for_status().json()["active_target"] == "blue mug"
+                assert ts.active_target == "blue mug" and plays.empty() and not spoken_requests
+                assert not rt.coordinator.has_motion_authority(RID)
+                return
             signal = (
                 (
                     await operator.post(
@@ -304,7 +362,7 @@ async def test_accepted_pending_correction_survives_optional_observation(
             assert not rt.coordinator.has_motion_authority(RID)
         finally:
             release.set()
-            for task in (old, fresh):
+            for task in (old, fresh, duplicate):
                 if task and not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
@@ -505,6 +563,7 @@ async def test_actual_native_final_target_continues_while_old_diagnostic_owned(
     [
         "parked-then-signed", "none-then-signed", "parked-then-typed",
         "parked-then-signed-forget", "signed-restore-after-tool", "signed-followup",
+        "signed-unrelated", "typed-unrelated",
     ],
 )
 async def test_pending_prior_correction_cannot_outrank_accepted_current_final_target(
@@ -521,10 +580,12 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
         "New independent topic: the crimson mug.",
         "What about it?",
     )
-    followup = variant == "signed-followup"
-    if followup:
+    unrelated = variant in {"signed-unrelated", "typed-unrelated"}
+    implicit_target = unrelated or variant == "signed-followup"
+    if implicit_target:
         X = "cerulean notebook"
-        PA, PB = "Actually, the cerulean notebook instead.", "Where is it?"
+        PA = "Actually, the cerulean notebook instead."
+        PB = "Explain photosynthesis." if unrelated else "Where is it?"
     OP, TOOL, BRIDGE = "o" * 40, "t" * 40, "s" * 40
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", OP)
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", TOOL)
@@ -604,8 +665,9 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             await a_release.wait()
             return reply({"action": "silence", "active_target": X})
         if prompt == PB:
-            if followup:
-                assert ctx["active_target"] == X
+            if implicit_target:
+                if not unrelated:
+                    assert ctx["active_target"] == X
                 return reply({"action": "silence"})
             if variant == "signed-restore-after-tool":
                 if not ctx.get("tool_results"):
@@ -620,6 +682,10 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                 assert ctx["active_target"] == Y
             return reply({"action": "silence", "active_target": Y})
         assert prompt == PC
+        if unrelated and not ctx.get("tool_results"):
+            return reply({"action": "tool", "tool_calls": [
+                {"name": "recall", "arguments": {"scope": "memory"}},
+            ]})
         return reply({"action": "silence"})
 
     async def bridge_http(request):
@@ -703,7 +769,7 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
             monkeypatch.setattr(rt.memory, "record_outcome", hold_actual_terminal)
             a = b = None
             try:
-                if followup:
+                if implicit_target:
                     (await user.post(URL + "/turn", headers=auth, json={
                         "event_id": "older-topic", "text": "Remember the green notebook.",
                     })).raise_for_status()
@@ -726,12 +792,12 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                     )
                     assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
                 payload = {"event_id": B, "text": PB}
-                if followup:
+                if implicit_target:
                     assert state.active_target == "green notebook"
                 else:
                     payload["active_target"] = Y
                 body = json.dumps(payload, separators=(",", ":")).encode()
-                if variant == "parked-then-typed":
+                if variant in {"parked-then-typed", "typed-unrelated"}:
                     b = asyncio.create_task(
                         user.post(URL + "/turn", headers=auth, json=json.loads(body))
                     )
@@ -757,7 +823,34 @@ async def test_pending_prior_correction_cannot_outrank_accepted_current_final_ta
                         f"traces={traces}"
                     )
                 assert not b.done() and not diag_returns.is_set()
-                expected, source = (X, A) if followup else (Y, B)
+                if unrelated:
+                    b_release.set()
+                    response = (await asyncio.wait_for(b, 3)).raise_for_status().json()
+                    prompt = next(ctx for ctx in traces if ctx["text"] == PB)
+                    from unittest.mock import AsyncMock
+
+                    from desk_robot import pet_brain
+
+                    settled = state.active_target_reference
+                    recall = AsyncMock(wraps=pet_brain.proactive_memory_recall_receipt)
+                    monkeypatch.setattr(pet_brain, "proactive_memory_recall_receipt", recall)
+                    followup = await user.post(URL + "/turn", headers=auth, json={
+                        "event_id": C, "text": PC,
+                    })
+                    result = followup.raise_for_status().json()
+                    row, = result["tool_results"]
+                    assert row["name"] == "recall" and row["ok"]
+                    assert row["data"]["scope"] == "memory"
+                    assert rt.memory.list_active_ideas(RID)[0].source_event_id == A
+                    recall.assert_awaited_once()
+                    query = recall.await_args.kwargs["query_hint"]
+                    assert query not in {"green notebook", X}, query
+                    assert settled is None and result["active_target"] is None
+                    assert prompt.get("active_target") is None
+                    assert response["active_target"] is None
+                    assert state.active_target_reference is None
+                    return
+                expected, source = (X, A) if implicit_target else (Y, B)
                 assert state.active_target == expected
                 assert state.active_target_reference.source_event_id == source
                 if variant == "parked-then-signed-forget":
