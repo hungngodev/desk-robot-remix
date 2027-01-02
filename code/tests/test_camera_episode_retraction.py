@@ -306,6 +306,62 @@ async def test_camera_forget_keeps_owner_reminder_after_reopen(fleet, tokens, ed
 
 
 @pytest.mark.parametrize("edit_source", [False, True], ids=["book", "visitor"])
+async def test_camera_forget_after_reminder_claim(fleet, tokens, edit_source):
+    import asyncio
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class HeldSpeaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            async with super().session(robots):
+                entered.set()
+                await release.wait()
+                yield
+
+    async with _camera_session(fleet, tokens, edit_source, "delete") as session:
+        rt, rid, _, mutate, _, _ = session
+        change = rt.pet.states[rid].scene_checkpoint.change
+        source = rt.pet._stored_change_event_ids[(rid, id(change))]
+        # Shared so the visitor's presence cannot independently veto delivery.
+        item = rt.memory.create_standing_intent(
+            rid, "visual", "red notebook", "Show the notebook.",
+            source_event_id=source, scope="shared",
+        )
+        speaker = HeldSpeaker(confirm_playback=True)
+        rt.conversation.speaker = speaker
+        task = asyncio.create_task(match_stored_standing_cue(rt.pet, rid, "Red notebook on desk"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            claim = rt.memory.get_standing_intent(item.id)
+            assert claim.state == "claimed" and claim.attempt_id and not claim.delivery_count
+            assert not speaker.spoken and speaker.last_playback_receipt_for(rid) is None
+            await mutate()
+            assert rt.memory.get_standing_intent(item.id) == (None if edit_source else claim)
+            release.set()
+            delivered = await asyncio.wait_for(task, 5)
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        saved = rt.memory.get_standing_intent(item.id)
+        confirmed = speaker.last_playback_confirmed_for(rid, utterance_id=claim.attempt_id)
+        if edit_source:
+            assert delivered == [] and not speaker.spoken and not confirmed and saved is None
+        else:
+            assert delivered == [item.id] and speaker.spoken == [(rid, item.message)]
+            assert confirmed and saved.state == "delivered" and saved.delivery_count == 1
+
+    fleet.pet_autostart_enabled = False
+    app = create_app(fleet)
+    async with app.router.lifespan_context(app):
+        store = app.state.runtime.memory
+        assert store is not rt.memory and store.get_standing_intent(item.id) == saved
+
+
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "visitor"])
 @pytest.mark.parametrize("scope", ["private", "shared"])
 async def test_forget_keeps_fresh_bystander_protection(fleet, tokens, edit_source, scope):
     async with _camera_session(fleet, tokens, edit_source, "delete") as session:
