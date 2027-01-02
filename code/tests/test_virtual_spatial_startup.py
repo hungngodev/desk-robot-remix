@@ -892,6 +892,102 @@ async def test_approach_event_after_reopen(tmp_path, monkeypatch, clock, case):
     assert len(jobs) == (2 if case == "regrant-new" else 1), (case, jobs)
 
 
+@pytest.mark.parametrize("edge", ["none", "fresh", "retry"])
+async def test_replayed_approach_during_new_job(tmp_path, monkeypatch, clock, edge):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    entered, release = asyncio.Event(), asyncio.Event()
+    pulse = _advance_drive(clock)
+    monkeypatch.setattr(controller, "asyncio", pulse)
+    question = "Approach the red key."
+    probing = False
+    calls = []
+
+    def plan(request):
+        # A replay must not preempt the newer job even without another tool call.
+        if probing:
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        return _go_plan(request)
+
+    async def grant(rt, post):
+        head = rt.coordinator.heads[ROBOT]
+        origin = head.world.x_mm, head.world.y_mm
+        rt.pet.states[ROBOT].enabled = True
+        clock.now += 0.1
+        await post(f"/ui/api/pet/{ROBOT}/permissions", {
+            "camera_enabled": True, "motion_enabled": True,
+        })
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        assert rt.spatial.state(ROBOT).grid.anchored
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(ROBOT)
+        assert not any(c.startswith("drive ") for c in head.commands)
+        assert (head.world.x_mm, head.world.y_mm) == origin
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(plan)) as client:
+        async with _project_app(virtual_settings(tmp_path, "desk"), token, client) as session:
+            rt, post, ask, _ = session
+            await grant(rt, post)
+            reply = await ask("original", question)
+            first, = rt.coordinator.jobs.values()
+            assert any(r["data"].get("job_id") == first.id for r in reply["tool_results"])
+            await asyncio.wait_for(rt.coordinator.tasks[first.id], 5)
+            assert first.state == "succeeded" and first._terminal_stop == "acknowledged"
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(plan)) as client,
+        _project_app(virtual_settings(tmp_path, "desk"), token, client) as (rt, post, ask, _),
+    ):
+        await grant(rt, post)
+        head = rt.coordinator.heads[ROBOT]
+        state = rt.pet.turn_states[ROBOT]
+        start = head.world.x_mm
+        sleep = pulse.sleep
+
+        async def hold(delay):
+            await sleep(delay)
+            if delay == 0.05 and not entered.is_set() and any(
+                c.startswith("drive ") for c in head.commands
+            ):
+                head.sync_world()
+                if head.world.x_mm > start:
+                    entered.set()
+                    await release.wait()
+
+        monkeypatch.setattr(pulse, "sleep", hold)
+        try:
+            reply = await ask("newer", question)
+            job, = rt.coordinator.jobs.values()
+            assert any(r["data"].get("job_id") == job.id for r in reply["tool_results"])
+            task = rt.coordinator.tasks[job.id]
+            await asyncio.wait_for(entered.wait(), 3)
+            assert job.state == "running" and job.id != first.id
+            before, offset = state.generation, len(head.commands)
+            if edge != "none":
+                probing = True
+                event = "original" if edge == "retry" else "fresh"
+                await asyncio.wait_for(ask(event, question), 3)
+            after = state.generation
+        finally:
+            release.set()
+        _, pending = await asyncio.wait({task}, timeout=5)
+        assert not pending and job._terminal_stop == "acknowledged", job.error
+        assert set(rt.coordinator.jobs) == {job.id}
+        assert not any(head.world.motor) and not rt.coordinator.has_motion_authority(ROBOT)
+        renewed = any(c.startswith("drive ") for c in head.commands[offset:])
+        trace = before, after, calls, job.state, job.error, renewed
+        if edge == "fresh":
+            assert after > before and calls and not renewed, trace
+            assert job.state == "cancelled" and "superseding turn" in (job.error or ""), trace
+        else:
+            assert after == before and not calls, trace
+            assert renewed and job.state == "succeeded", trace
+            assert 10 <= head.world.x_mm - start < 30
+
+
 async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
     from test_phase7_virtual_sessions import _set_env_tokens
     from test_project_brain_tool_outcome import _project_app
