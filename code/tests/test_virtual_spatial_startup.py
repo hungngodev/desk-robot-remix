@@ -500,3 +500,686 @@ async def test_directed_approach_reply_matches_dispatch(
                 assert draft not in reply["text"] and draft not in retry["text"]
                 history = rt.conversation.histories.get(ROBOT, ())
                 assert all(draft not in entry["content"] for entry in history)
+
+
+async def test_spatial_recall_preserves_survey_coordinates(tmp_path, clock):
+    rt = await launch(tmp_path, "desk")
+    replies = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            if rows := context.get("tool_results"):
+                replies.extend(rows)
+                return BrainDecision(action="silence")
+            return BrainDecision(action="tool", tool_calls=(
+                ToolCall("seen", "recall", {"op": "search", "scope": "spatial"}, turn_generation),
+            ))
+
+    try:
+        clock.now = time.monotonic() + 0.1
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        state = rt.spatial.state(ROBOT)
+        transform = state.map_to_odom
+        assert transform and transform.point(0, 0) != (0, 0)
+        projected = {
+            (ev.label, ev.frame_seq): ev.floor_mm for ev in state.observations
+            if ev.floor_mm is not None
+        }
+        assert projected
+        rt.pet.states[ROBOT].enabled = True
+        rt.pet.conversation.chat = Planner()
+        await rt.pet.run_brain_turn(ROBOT, InteractionTurn(
+            ROBOT, 0, "human", "Where did you see things?", is_directed=True,
+            source_event_id="desk-recall",
+        ))
+        receipt, = replies
+        assert receipt["ok"], receipt
+        spatial = receipt["data"]["spatial_recall"]
+        assert spatial["sightings"] and not spatial["navigation_authorized"]
+        assert spatial["frame"] in ("map", "odom")
+        for row in spatial["sightings"]:
+            assert row["current_presence"] == "unknown"
+            xy = row["floor_mm"]
+            mapped = transform.point(*xy) if spatial["frame"] == "odom" else tuple(xy)
+            assert mapped == pytest.approx(projected[row["label"], row["frame_seq"]], abs=1)
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+async def test_curiosity_approach_respects_timed_silence(tmp_path, quiet, monkeypatch, clock):
+    monkeypatch.setattr(controller, "asyncio", _advance_drive(clock))
+    rt = await launch(tmp_path, "desk")
+    prompts = []
+
+    class Planner:
+        async def decide(self, context, tools, *, turn_generation):
+            prompts.append(context["text"])
+            if len(prompts) == 1 and "approach" in tools:
+                return BrainDecision(action="tool", tool_calls=(
+                    ToolCall("go", "approach", {"target": "red key", "max_steps": 1}),
+                ))
+            return BrainDecision(action="silence")
+
+    async def ask(event, text):
+        return await rt.pet.run_brain_turn(ROBOT, InteractionTurn(
+            ROBOT, 0, "human", text, is_directed=True, source_event_id=event,
+        ))
+
+    try:
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        rt.pet.states[ROBOT].enabled = True
+        rt.pet.conversation.chat = Planner()
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        if quiet:
+            await ask("quiet", "Please be quiet for five minutes")
+            assert not prompts
+        assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+        assert not rt.coordinator.jobs
+        head = rt.coordinator.heads[ROBOT]
+        start = head.world.x_mm, head.world.y_mm
+        offset = len(head.commands)
+        question = "How many days are in a week?"
+        reply = await ask("calendar", question)
+        assert prompts and prompts[0] == question
+        dispatched = any(row["data"].get("dispatched") for row in reply.tool_results)
+        jobs = list(rt.coordinator.jobs.values())
+        for job in jobs:
+            await asyncio.wait_for(rt.coordinator.tasks[job.id], 5)
+        dx, dy = head.world.x_mm - start[0], head.world.y_mm - start[1]
+        drives = [cmd for cmd in head.commands[offset:] if cmd.startswith("drive ")]
+        assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+        assert not any(head.world.motor) and ROBOT not in rt.coordinator.permits
+        if quiet:
+            assert not dispatched and not jobs and not drives and dx == dy == 0, (
+                dispatched, [j.state for j in jobs], len(drives), drives[:1], dx, dy,
+            )
+        else:
+            job, = jobs
+            assert dispatched and job.state == "succeeded", job.error
+            assert job.result["target_observed"] and not job.result["arrived"]
+            assert drives and 10 <= dx < 30
+    finally:
+        await rt.close()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_planner_pose_tracks_camera_source(tmp_path, monkeypatch, clock, switch):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    poses = []
+
+    def planner(request):
+        message = json.loads(request.content)["messages"][-1]
+        poses.append(json.loads(message["content"])["observations"].get("pose_anchored"))
+        decision = {"action": "silence", "text": "", "tool_calls": []}
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(planner)) as client:
+        async with _project_app(settings, token, client) as (rt, post, ask, _):
+            rt.pet.states[ROBOT].enabled = True
+            clock.now = time.monotonic() + 0.1
+            await post(f"/ui/api/pet/{ROBOT}/permissions", {
+                "camera_enabled": True, "motion_enabled": True,
+            })
+            assert rt.spatial.state(ROBOT).map_to_odom is not None
+            if switch:
+                await post(f"/ui/api/pet/{ROBOT}/media/source", {"source": "none"})
+            # The next turn must not depend on a dashboard poll retiring the old survey.
+            await ask("pose", "What is nearby?")
+            anchored = rt.spatial.state(ROBOT).map_to_odom is not None
+            assert anchored is not switch
+            assert poses and (poses[0] is True) == anchored
+
+
+async def test_reopen_motion_does_not_restore_unused_pickup_permit(tmp_path, monkeypatch):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _csrf_from_ui, _open_app, _set_env_tokens
+
+    operator, tool = _set_env_tokens(monkeypatch)
+    owner = {"Authorization": f"Bearer {operator}"}
+    caller = {"Authorization": f"Bearer {tool}"}
+    path = f"/v1/robots/{ROBOT}"
+    payload = {"target": "key", "color": "red"}
+    for reopened in (False, True):
+        settings = virtual_settings(tmp_path, "desk")
+        settings.chat_backend = settings.speaker_backend = "simulated"
+        monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+        async with _open_app(create_app(settings)) as (rt, client):
+            coord = rt.coordinator
+            assert not settings.robot(ROBOT).motion_enabled
+            csrf = _csrf_from_ui((await client.get("/ui")).text)
+            response = await client.post(
+                f"/ui/api/pet/{ROBOT}/permissions",
+                headers={"X-Desk-Robot-UI-CSRF": csrf},
+                json={"camera_enabled": True, "motion_enabled": True},
+            )
+            response.raise_for_status()
+            assert settings.robot(ROBOT).motion_enabled
+            if reopened:
+                head = coord.heads[ROBOT]
+                before = list(head.commands)
+                rejected = await client.post(path + "/pickup", headers=caller, json=payload)
+                assert rejected.status_code == 409, rejected.text
+                assert "Operator permit missing or expired" in rejected.json()["error"]
+                assert not coord.jobs and head.commands == before
+
+            grant = await client.post(path + "/enable", headers=owner)
+            assert grant.raise_for_status().json()["operator_permit"]
+            assert ROBOT in coord.permits
+            if not reopened:
+                continue  # Close with a live, unused grant, not one consumed by a job.
+            try:
+                accepted = await client.post(path + "/pickup", headers=caller, json=payload)
+                assert accepted.status_code == 202, accepted.text
+                assert accepted.json()["id"] in coord.jobs and ROBOT not in coord.permits
+            finally:
+                (await client.post(path + "/stop", headers=owner)).raise_for_status()
+            assert not coord.has_motion_authority(ROBOT)
+
+
+async def test_body_swap_rejects_an_unexpired_query_after_reanchoring(tmp_path, monkeypatch, clock):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _csrf_from_ui, _open_app, _set_env_tokens
+
+    _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    settings.chat_backend = settings.speaker_backend = "simulated"
+    monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+    async with _open_app(create_app(settings)) as (rt, client):
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        spatial = rt.spatial
+        state = spatial.state(ROBOT)
+
+        async def post(path, payload):
+            response = await client.post(
+                f"/ui/api/pet/{ROBOT}/{path}", headers=headers, json=payload,
+            )
+            return response.raise_for_status().json()
+
+        def plan(query):
+            start, heading = spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+            return spatial.plan_navigation(
+                ROBOT, start=start, heading=heading, label=query.label, query=query,
+            )
+
+        await post("permissions", {"camera_enabled": True, "motion_enabled": True})
+        assert state.map_to_odom and state.viewpoints
+        clock.now += 0.01
+        old = spatial.make_query(ROBOT, label="red keys")
+        _, prior, _ = plan(old)
+        assert prior.search_hint_mm is not None
+        head = rt.coordinator.heads[ROBOT]
+        assert (await post("desk/action", {"action": "swap_body"}))["ok"]
+        replacement = rt.coordinator.heads[ROBOT]
+        assert replacement is not head and not replacement.world.objects
+        assert not settings.robot(ROBOT).motion_enabled
+        assert state.map_to_odom is None and not state.viewpoints
+
+        await post("permissions", {"motion_enabled": True})
+        assert state.map_to_odom and state.viewpoints
+        assert state.body_boot == replacement.world.body_boot
+        assert state.camera_boot == replacement.world.head_boot
+        assert old.created_us <= spatial.now_us() < old.deadline_us
+        assert old.created_continuous_us <= spatial.now_continuous_us() < old.deadline_continuous_us
+        route, stale, _ = plan(old)
+        assert stale.status == "rejected" and stale.reason == "origin_map_or_camera_changed"
+        assert not route.cells
+        route, current, _ = plan(spatial.make_query(ROBOT, label=old.label))
+        assert current.status == "last_seen" and current.seen_at_wall_s == prior.seen_at_wall_s
+        assert current.confirmed_floor_mm is None and current.search_hint_mm is None
+        assert not route.cells and not rt.coordinator.has_motion_authority(ROBOT)
+        assert not any(cmd.startswith("drive ") for cmd in replacement.commands)
+
+
+def _go_plan(request):
+    context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+    if context.get("tool_results"):
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+    call = {"name": "approach", "arguments": {"target": "red key", "max_steps": 1}}
+    return httpx.Response(200, json={"message": {"tool_calls": [{"function": call}]}})
+
+
+def _advance_drive(clock):
+    class PulseClock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay):
+            if delay == 0.05:
+                clock.now += delay
+            else:
+                await asyncio.sleep(delay)
+
+    return PulseClock()
+
+
+@pytest.mark.parametrize("edge", ["none", "ordinary", "typed-quiet", "duration"])
+async def test_curiosity_drive_renewal_after_quiet(tmp_path, monkeypatch, clock, edge):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = virtual_settings(tmp_path, "desk")
+    entered, release = asyncio.Event(), asyncio.Event()
+    questions = []
+
+    def plan(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        questions.append(ctx["text"])
+        if ctx["text"] == "How many days are in a week?":
+            return _go_plan(request)
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(plan), trust_env=False) as client,
+        _project_app(settings, token, client) as (rt, post, ask, _),
+    ):
+        head = rt.coordinator.heads[ROBOT]
+        pulse = _advance_drive(clock)
+        sleep = pulse.sleep
+        state = rt.pet.turn_states[ROBOT]
+        rt.pet.states[ROBOT].enabled = True
+        clock.now = time.monotonic() + 0.1
+        await post(f"/ui/api/pet/{ROBOT}/permissions", {
+            "camera_enabled": True, "motion_enabled": True,
+        })
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+
+        start = head.world.x_mm
+        initial = rt.pet.states[ROBOT].quiet_revision
+
+        async def hold(delay):
+            await sleep(delay)
+            if delay == 0.05 and not entered.is_set() and any(
+                c.startswith("drive ") for c in head.commands
+            ):
+                head.sync_world()
+                if head.world.x_mm <= start:
+                    return
+                entered.set()
+                await release.wait()
+
+        monkeypatch.setattr(pulse, "sleep", hold)
+        monkeypatch.setattr(controller, "asyncio", pulse)
+        try:
+            await ask("calendar", "How many days are in a week?")
+            job, = rt.coordinator.jobs.values()
+            task = rt.coordinator.tasks[job.id]
+            await asyncio.wait_for(entered.wait(), 3)
+            before, offset, rounds = state.generation, len(head.commands), len(questions)
+            assert job.state == "running" and not rt.conversation.timed_quiet_active(ROBOT)
+            if edge == "typed-quiet":
+                reply = await ask("quiet", "Please be quiet for five minutes")
+                assert not reply["text"] and len(questions) == rounds
+            elif edge == "ordinary":
+                await ask("new", "What month follows May?")
+                assert len(questions) > rounds
+            elif edge == "duration":
+                response = await post(f"/v1/pet/{ROBOT}/timed-quiet", {"duration_s": 300})
+                assert not response["motor_authorized"]
+            assert (state.generation > before) is (edge in ("ordinary", "typed-quiet"))
+            quiet = edge in ("typed-quiet", "duration")
+            assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+            if edge == "duration":
+                assert rt.pet.states[ROBOT].quiet_revision > initial
+        finally:
+            release.set()
+        _, pending = await asyncio.wait({task}, timeout=5)
+        assert not pending and job._terminal_stop == "acknowledged", (edge, job.state, job.error)
+        assert rt.conversation.timed_quiet_active(ROBOT) is quiet
+        assert not any(head.world.motor) and not rt.coordinator.has_motion_authority(ROBOT)
+        renewals = [c for c in head.commands[offset:] if c.startswith("drive ")]
+        if edge == "none":
+            assert renewals and job.state == "succeeded"
+            assert 10 <= head.world.x_mm - start < 30
+        else:
+            assert not renewals, (edge, len(renewals), job.state, job.error)
+            assert job.state in {"cancelled", "failed"} and not job.result, job.error
+            if edge in ("ordinary", "typed-quiet"):
+                assert job.state == "cancelled" and "superseding turn" in (job.error or "")
+
+
+@pytest.mark.parametrize("case", ["motion-off", "regrant-retry", "regrant-new"])
+async def test_approach_event_after_reopen(tmp_path, monkeypatch, clock, case):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    monkeypatch.setattr(controller, "asyncio", _advance_drive(clock))
+    question = "Approach the red key."
+    jobs = []
+
+    for reopened in (False, True):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_go_plan)) as client:
+            settings = virtual_settings(tmp_path, "desk")
+            async with _project_app(settings, token, client) as (rt, post, ask, _):
+                head = rt.coordinator.heads[ROBOT]
+                assert not settings.robot(ROBOT).motion_enabled and not rt.coordinator.jobs
+                rt.pet.states[ROBOT].enabled = True
+                clock.now += 0.1
+                grant = not reopened or case != "motion-off"
+                await post(f"/ui/api/pet/{ROBOT}/permissions", {
+                    "camera_enabled": True, "motion_enabled": grant,
+                })
+                if grant:
+                    await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+                    assert rt.spatial.state(ROBOT).grid.anchored
+                event = "another" if reopened and case == "regrant-new" else "original"
+                start = head.world.x_mm
+                reply = await ask(event, question)
+                if rt.coordinator.jobs:
+                    job, = rt.coordinator.jobs.values()
+                    await asyncio.wait_for(rt.coordinator.tasks[job.id], 5)
+                    assert job.state == "succeeded", job.error
+                    assert job.result["target_observed"] and not job.result["arrived"]
+                    assert 10 <= head.world.x_mm - start < 30
+                    assert any(r["data"].get("job_id") == job.id for r in reply["tool_results"])
+                    jobs.append(job.id)
+                else:
+                    assert head.world.x_mm == start
+                    assert not any(cmd.startswith("drive ") for cmd in head.commands)
+                assert not any(head.world.motor) and ROBOT not in rt.coordinator.permits
+                if not reopened:
+                    assert len(jobs) == 1
+                    await ask(event, question)
+                    assert list(rt.coordinator.jobs) == jobs
+    assert len(jobs) == (2 if case == "regrant-new" else 1), (case, jobs)
+
+
+@pytest.mark.parametrize("edge", ["none", "fresh", "retry"])
+async def test_replayed_approach_during_new_job(tmp_path, monkeypatch, clock, edge):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    entered, release = asyncio.Event(), asyncio.Event()
+    pulse = _advance_drive(clock)
+    monkeypatch.setattr(controller, "asyncio", pulse)
+    question = "Approach the red key."
+    probing = False
+    calls = []
+
+    def plan(request):
+        # A replay must not preempt the newer job even without another tool call.
+        if probing:
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+        return _go_plan(request)
+
+    async def grant(rt, post):
+        head = rt.coordinator.heads[ROBOT]
+        origin = head.world.x_mm, head.world.y_mm
+        rt.pet.states[ROBOT].enabled = True
+        clock.now += 0.1
+        await post(f"/ui/api/pet/{ROBOT}/permissions", {
+            "camera_enabled": True, "motion_enabled": True,
+        })
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        assert rt.spatial.state(ROBOT).grid.anchored
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(ROBOT)
+        assert not any(c.startswith("drive ") for c in head.commands)
+        assert (head.world.x_mm, head.world.y_mm) == origin
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(plan)) as client:
+        async with _project_app(virtual_settings(tmp_path, "desk"), token, client) as session:
+            rt, post, ask, _ = session
+            await grant(rt, post)
+            reply = await ask("original", question)
+            first, = rt.coordinator.jobs.values()
+            assert any(r["data"].get("job_id") == first.id for r in reply["tool_results"])
+            await asyncio.wait_for(rt.coordinator.tasks[first.id], 5)
+            assert first.state == "succeeded" and first._terminal_stop == "acknowledged"
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(plan)) as client,
+        _project_app(virtual_settings(tmp_path, "desk"), token, client) as (rt, post, ask, _),
+    ):
+        await grant(rt, post)
+        head = rt.coordinator.heads[ROBOT]
+        state = rt.pet.turn_states[ROBOT]
+        start = head.world.x_mm
+        sleep = pulse.sleep
+
+        async def hold(delay):
+            await sleep(delay)
+            if delay == 0.05 and not entered.is_set() and any(
+                c.startswith("drive ") for c in head.commands
+            ):
+                head.sync_world()
+                if head.world.x_mm > start:
+                    entered.set()
+                    await release.wait()
+
+        monkeypatch.setattr(pulse, "sleep", hold)
+        try:
+            reply = await ask("newer", question)
+            job, = rt.coordinator.jobs.values()
+            assert any(r["data"].get("job_id") == job.id for r in reply["tool_results"])
+            task = rt.coordinator.tasks[job.id]
+            await asyncio.wait_for(entered.wait(), 3)
+            assert job.state == "running" and job.id != first.id
+            before, offset = state.generation, len(head.commands)
+            if edge != "none":
+                probing = True
+                event = "original" if edge == "retry" else "fresh"
+                await asyncio.wait_for(ask(event, question), 3)
+            after = state.generation
+        finally:
+            release.set()
+        _, pending = await asyncio.wait({task}, timeout=5)
+        assert not pending and job._terminal_stop == "acknowledged", job.error
+        assert set(rt.coordinator.jobs) == {job.id}
+        assert not any(head.world.motor) and not rt.coordinator.has_motion_authority(ROBOT)
+        renewed = any(c.startswith("drive ") for c in head.commands[offset:])
+        trace = before, after, calls, job.state, job.error, renewed
+        if edge == "fresh":
+            assert after > before and calls and not renewed, trace
+            assert job.state == "cancelled" and "superseding turn" in (job.error or ""), trace
+        else:
+            assert after == before and not calls, trace
+            assert renewed and job.state == "succeeded", trace
+            assert 10 <= head.world.x_mm - start < 30
+
+
+async def test_approach_ack_after_body_swap(tmp_path, monkeypatch, clock):
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _project_app
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = virtual_settings(tmp_path, "desk")
+    entered, release = asyncio.Event(), asyncio.Event()
+    held = []
+    rounds = 0
+
+    def plan(request):
+        nonlocal rounds
+        rounds += 1
+        return _go_plan(request)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(plan), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, ask, _),
+    ):
+        ui = f"/ui/api/pet/{ROBOT}"
+        coord = rt.coordinator
+        old = coord.heads[ROBOT]
+        command = old.command
+        journal = rt.memory.create_project(ROBOT, "Find the red key")
+
+        async def hold(text):
+            ack = await command(text)
+            if text.startswith("drive ") and not entered.is_set():
+                x = old.world.x_mm
+                clock.now += 0.1
+                old.sync_world()
+                assert ack["ok"] and old.world.x_mm > x
+                held.append(asyncio.current_task())
+                entered.set()
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        continue  # Only the already-accepted transport reply is delayed.
+            return ack
+
+        monkeypatch.setattr(old, "command", hold)
+        rt.pet.states[ROBOT].enabled = True
+        clock.now = time.monotonic() + 0.1
+        await post(ui + "/permissions", {"camera_enabled": True, "motion_enabled": True})
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        assert rt.spatial.state(ROBOT).map_to_odom is not None
+        try:
+            reply = await ask("approach-before-swap", "Approach the red key.")
+            row, = reply["tool_results"]
+            assert row["status"] == "queued" and not row["verified_motion"]
+            job = coord.jobs[row["data"]["job_id"]]
+            task = coord.tasks[job.id]
+            await asyncio.wait_for(entered.wait(), 3)
+            assert job.state == "running"
+            swap = await asyncio.wait_for(post(ui + "/desk/action", {"action": "swap_body"}), 8)
+            assert swap["ok"] and not held[0].done()
+            new = coord.heads[ROBOT]
+            assert new is not old and new.world.body_boot != old.world.body_boot
+            assert not settings.robot(ROBOT).motion_enabled
+            assert rt.spatial.state(ROBOT).map_to_odom is None
+            heads = (old, new)
+            assert all(not h.world.armed and h.world.motor == (0, 0) for h in heads)
+            positions = [(h.world.x_mm, h.world.y_mm) for h in heads]
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*held, return_exceptions=True), 3)
+        _, pending = await asyncio.wait({task}, timeout=5)
+        assert not pending and (task.cancelled() or task.exception() is None)
+        assert job.state in {"failed", "cancelled"} and job.result is None
+        assert [(h.world.x_mm, h.world.y_mm) for h in heads] == positions
+        assert not any(c.startswith(("drive ", "arm", "lift ", "grip ")) for c in new.commands)
+        assert rt.memory.get_project(ROBOT, journal.id) == journal
+        await post(ui + "/stop", {})
+        assert not coord.has_motion_authority(ROBOT)
+
+        # Restore the game, not the old pose or permission.
+        assert (await post(ui + "/desk/action", {"action": "swap_body"}))["ok"]
+        restored = coord.heads[ROBOT]
+        assert restored is not old and restored is not new
+        assert not settings.robot(ROBOT).motion_enabled
+        assert rt.spatial.state(ROBOT).map_to_odom is None
+        await post(ui + "/permissions", {"camera_enabled": True, "motion_enabled": True})
+        state = rt.spatial.state(ROBOT)
+        assert state.map_to_odom and state.viewpoints
+        assert state.body_boot == restored.world.body_boot
+        assert any(
+            e.label == "red keys" and e.camera_boot == restored.world.head_boot
+            and e.epoch == state.epoch and e.floor_mm is not None
+            for e in state.observations
+        )
+        assert not coord.has_motion_authority(ROBOT)
+
+        assert [c for c in old.commands if c.startswith("drive ")] == ["drive 40 40 200"]
+        assert not any(c.startswith("drive ") for c in restored.commands)
+        rt.pet.states[ROBOT].enabled = True
+        clock.now = max(clock.now, time.monotonic()) + 0.1
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
+        clock.now += 0.01
+        start, heading = rt.spatial.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        assert heading == 0
+        initial_x = restored.world.x_mm
+        frame = restored.camera_identity[1]
+        before = set(coord.jobs)
+        rounds = 0
+        stop_reads = []
+        read_stop = rt.pet.host_stop_state
+
+        def trace_stop(robot_id=None):
+            status = read_stop(robot_id)
+            owner = coord.jobs.get(coord._fleet_motion_owner)
+            point = (
+                rounds, status["state"], status["blocked"], state.epoch,
+                owner._terminal_stop if owner else None,
+                coord._stop_confirmations.pending.get(ROBOT, 0),
+            )
+            if not stop_reads or stop_reads[-1] != point:
+                stop_reads.append(point)
+            return status
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rt.pet, "host_stop_state", trace_stop)
+            patch.setattr(controller, "asyncio", _advance_drive(clock))
+            response = await ask("approach-restored", "Approach the red key.")
+            assert len(response["tool_results"]) == 1, {
+                "rounds": rounds, "stop_reads": stop_reads,
+                "map": (state.epoch, state.invalidated_reason),
+                "drives": sum(c.startswith("drive ") for c in restored.commands),
+                "jobs": [
+                    (j.id, j.state, j._terminal_stop)
+                    for j in coord.jobs.values() if j.id not in before
+                ],
+            }
+            fresh, = response["tool_results"]
+            assert fresh["name"] == "approach"
+            assert fresh["ok"] and fresh["data"]["dispatched"] and not fresh["pickup_authorized"]
+            assert fresh["status"] == "queued" and not fresh["verified_motion"]
+            current = coord.jobs[fresh["data"]["job_id"]]
+            assert current.robot_id == ROBOT and current.id == fresh["data"]["job_id"]
+            assert set(coord.jobs) - before == {current.id} and current.id != job.id
+            await asyncio.wait_for(asyncio.shield(coord.tasks[current.id]), 5)
+
+        assert current.state == "succeeded", current.error
+        assert current.result["final_cell"] == (start[0] + 1, start[1])
+        assert current.result["target_observed"] and not current.result["arrived"]
+        assert restored.camera_identity[1] > frame
+        assert 10 <= restored.world.x_mm - initial_x < 30
+        assert not restored.world.armed and restored.world.motor == (0, 0)
+        assert [c for c in old.commands if c.startswith("drive ")] == ["drive 40 40 200"]
+        assert not any(c.startswith(("drive ", "arm", "lift ", "grip ")) for c in new.commands)
+        assert [(h.world.x_mm, h.world.y_mm) for h in heads] == positions
+        assert not coord.has_motion_authority(ROBOT)
+        assert job.state in {"failed", "cancelled"} and job.result is None
+        assert rt.memory.get_project(ROBOT, journal.id) == journal
+
+@pytest.mark.parametrize("sleep_s", [0, 6])
+async def test_first_status_after_sleep(tmp_path, clock, monkeypatch, sleep_s):
+    from desk_robot.api import create_app
+    from test_phase7_virtual_sessions import _open_app, _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = virtual_settings(tmp_path, "desk")
+    settings.chat_backend = settings.speaker_backend = "simulated"
+    monkeypatch.delenv(settings.speech_bridge_token_env, raising=False)
+    async with _open_app(create_app(settings)) as (rt, client):
+        async def ready():
+            response = await client.get(
+                f"/v1/robots/{ROBOT}/status", headers={"Authorization": f"Bearer {token}"},
+            )
+            payload = response.raise_for_status().json()
+            assert not payload["armed"] and payload["safety"]["ready"]
+            assert payload["ranges"]["valid_mask"] == 31
+            return payload["capabilities"]["spatial"]["ready"]
+
+        await rt.apply_owner_permissions(ROBOT, camera_enabled=True, motion_enabled=True)
+        sp = rt.spatial
+        assert not sp.check_host_suspend(ROBOT)
+        assert await ready()
+        state = sp.state(ROBOT)
+        start, heading = sp.localized_pose_cell_heading(ROBOT, state.last_navigation_pose)
+        clock.now += 0.2
+        monkeypatch.setattr(spatial_runtime, "continuous_monotonic", lambda: clock.now + sleep_s)
+        first = await ready()
+        before = sp.grid_summary(ROBOT)
+        route, _, _ = sp.plan_navigation(ROBOT, start=start, heading=heading, goal=start)
+        second = await ready()
+        assert not before["motor_authorized"] and not before["navigation_authorized"]
+        assert not route.may_execute and not rt.coordinator.jobs
+        assert not any(c.startswith("drive ") for c in rt.coordinator.heads[ROBOT].commands)
+        if sleep_s:
+            assert route.status == "rejected" and not second, (route.reason, second)
+            assert not first, (first, before["anchored"], route.reason, second)
+        else:
+            assert first and second and route.status == "planned", route.reason

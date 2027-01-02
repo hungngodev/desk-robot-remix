@@ -2926,9 +2926,14 @@ async def simulated_motion_clock(monkeypatch):
         timer.cancel()
 
 
-@pytest.mark.parametrize("release_frozen,dropped", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("release_frozen,dropped,lost_terminal", [
+    pytest.param(False, False, False, id="False-False"),
+    pytest.param(True, False, False, id="True-False"),
+    pytest.param(False, True, False, id="False-True"),
+    pytest.param(False, True, True, id="drop-with-overlapping-stop"),
+])
 async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
-    settings, tmp_path, release_frozen, dropped, simulated_motion_clock,
+    settings, tmp_path, release_frozen, dropped, lost_terminal, simulated_motion_clock,
 ):
     """Replay real Mac grasp code with synthetic WROOM and live-frame receipts."""
     import json
@@ -3018,9 +3023,15 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
             commanded_grip = int(value.split()[1])
         elif value.startswith("lift "):
             commanded_lift = int(value.split()[1])
-        if value == "halt" and not halt_pending.done():
-            halt_pending.set_result(None)
-            await allow_halt.wait()
+        if value == "halt":
+            if not halt_pending.done():
+                halt_pending.set_result(None)
+                await allow_halt.wait()
+                if lost_terminal:
+                    raise RuntimeError("Lost pickup HALT receipt")
+            elif lost_terminal:
+                # The second HALT has reached the simulated body. Lose only the first reply.
+                allow_halt.set()
         return receipt
 
     head.status = status
@@ -3080,9 +3091,12 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
         allow_contact.set()
 
         await expect_phase(halt_pending, timeout=10)
-        # Verified placement and jaw opening alone cannot release ownership:
-        # the terminal HALT receipt is still in flight.
+        assert c.host_stop_state(head.id)["state"] == "pending"
+        assert c.host_stop_state(peer.id)["state"] == "fleet_blocked"
+        assert not c.tasks[job.id].done()
+        # An operation failure does not settle the pending stop.
         if dropped:
+            assert job.state == "failed" and "object_lost" in job.error
             assert head.commands.count(open_command) == 1
             assert any(event.startswith("object_lost:") for event in job.events)
         else:
@@ -3094,8 +3108,23 @@ async def test_tactile_pickup_fleet_owner_covers_contact_release_and_halt(
         with pytest.raises(OperationError, match="one moving pet"):
             c.manual(peer.id, "drive 10 10 100")
         assert peer.commands == []
-        allow_halt.set()
+        if lost_terminal:
+            urgent = await c._tracked_stop(head.id, explicit_recovery=False)
+            assert urgent["ok"] and allow_halt.is_set()
+        else:
+            allow_halt.set()
         await c.tasks[job.id]
+        if lost_terminal:
+            assert "STOP failed" in job.error and not head.armed
+            assert not any(event.startswith("stop acknowledged;") for event in job.events)
+            assert c.host_stop_state(head.id)["state"] == "unconfirmed"
+            assert c.host_stop_state(peer.id)["state"] == "fleet_blocked"
+            assert c._fleet_motion_owner == job.id
+            with pytest.raises(OperationError, match="one moving pet"):
+                c.manual(peer.id, "drive 10 10 100")
+            assert not peer.commands
+            assert (await c.stop(head.id))["ok"]
+            assert c.host_stop_state(head.id)["state"] == "idle_or_confirmed"
         if dropped:
             assert job.state == "failed"
             assert job.result is None
@@ -3927,11 +3956,15 @@ async def test_status_transport_delay_adds_to_ranging_freshness_at_both_gates(
         await coordinator.close()
 
 
-@pytest.mark.parametrize("never_settles", [False, True])
+@pytest.mark.parametrize(
+    "jaw", ["settles", "read_error", "unsettled"], ids=["False", "True", "unsettled"],
+)
 async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
-    settings, tmp_path, never_settles,
+    settings, tmp_path, jaw, capsys, simulated_motion_clock,
 ):
     import json
+
+    from desk_robot.grasp_feedback import _RELIEF_WAIT_S
 
     calibration = json.loads(settings.robots[0].calibration.read_text())
     calibration.update(
@@ -3955,24 +3988,30 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     down_angle = calibration.get("lift_down", 60)
     commanded_grip = 90
     commanded_lift = calibration.get("lift_up", 110)
+    open_ack_at = halt_at = None
     open_polls = 0
+    trace = []
     orig_cmd = head.command
     orig_status = head.status
 
     async def status():
         nonlocal open_polls
         body = await orig_status()
-        head._watchdog(round(time.monotonic() * 1000))
+        head._watchdog(round(simulated_motion_clock.now_s * 1000))
         settled = True
         grip_now = commanded_grip
         if f"grip {open_angle}" in head.commands and f"lift {down_angle}" not in head.commands:
             open_polls += 1
-            if never_settles:
-                # Simulate frozen/unsettled jaw before timeout/rejection without burning 6s.
+            if jaw == "read_error":
                 raise OperationError("Gripper commanded target not confirmed")
-            if open_polls < 3:
-                grip_now = min(120, open_angle + 4)
+            if jaw == "unsettled":
+                # Matching angles alone do not establish settlement.
                 settled = False
+            elif open_polls < 3:
+                grip_now = min(120, open_angle + 4)
+                settled = open_polls == 2
+            if open_polls <= 3:
+                trace.append(("sample", grip_now, commanded_grip, settled))
         body["armed"] = head.armed
         body["servo"] = {
             "attached": True, "position_source": "commanded",
@@ -3983,11 +4022,20 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         return body
 
     async def command(value):
-        nonlocal commanded_grip, commanded_lift
+        nonlocal commanded_grip, commanded_lift, open_ack_at, halt_at
+        if value == "halt" and halt_at is None:
+            halt_at = simulated_motion_clock.now_s
+        servo = value.startswith(("grip ", "lift "))
+        if servo:
+            trace.append(("attempt", value, open_polls))
         if value == f"lift {down_angle}":
-            assert not never_settles
+            assert jaw == "settles" and commanded_grip == open_angle
             assert open_polls >= 3, "lift down sent before settled open jaw status"
         receipt = await orig_cmd(value)
+        if value == f"grip {open_angle}" and open_ack_at is None:
+            open_ack_at = simulated_motion_clock.now_s
+        if servo:
+            trace.append(("returned", value, open_polls))
         if value.startswith("grip "):
             commanded_grip = int(value.split()[1])
         elif value.startswith("lift "):
@@ -3998,7 +4046,8 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 
     async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         frames[:] = [SimpleNamespace(
-            source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
+            source="proactive", jpeg=await head.snapshot(),
+            received_at=simulated_motion_clock.now_s,
         )]
         return frames[0]
 
@@ -4022,13 +4071,26 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     try:
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
-        await asyncio.wait_for(c.tasks[job.id], timeout=6)
+        await asyncio.wait_for(c.tasks[job.id], timeout=12)  # Beyond the 6 s jaw wait.
+        with capsys.disabled():
+            print("Synthetic jaw:", jaw, trace, open_polls, job._terminal_stop)
         assert job.state == "failed"
-        if never_settles:
-            assert "commanded target not confirmed" in job.error
+        assert job._terminal_stop == "acknowledged"
+        assert ("returned", f"grip {open_angle}", 0) in trace
+        assert open_ack_at is not None
+        if jaw != "settles":
+            if jaw == "read_error":
+                assert "commanded target not confirmed" in job.error
+            else:
+                assert job.error == "TimeoutError"
+                # An early adapter timeout can produce the same error after three samples.
+                assert halt_at is not None and halt_at - open_ack_at >= _RELIEF_WAIT_S
+                assert trace[-3:] == [("sample", open_angle, open_angle, False)] * 3
+            assert open_polls >= 1
+            assert not any(row[:2] == ("attempt", f"lift {down_angle}") for row in trace)
             assert f"lift {down_angle}" not in head.commands
         else:
-            assert open_polls >= 3
+            assert open_polls >= 3, (job.error, job._terminal_stop, trace, head.commands)
             assert head.commands.index(f"grip {open_angle}") < head.commands.index(
                 f"lift {down_angle}"
             )
@@ -4036,29 +4098,18 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         await c.close()
 
 
-@pytest.mark.parametrize("slip_phase", ["lift_up", "hold_interval"])
+@pytest.mark.parametrize(
+    "slip_phase", ["lift_up", "sixth_read", "hold_interval", "steady", "steady_slow_lift"],
+)
 async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
-    settings, tmp_path, slip_phase, monkeypatch,
+    settings, tmp_path, slip_phase, simulated_motion_clock, monkeypatch, capsys,
 ):
     """Tactile loss during lift_up or hold_seconds aborts promptly without jaw re-close."""
     import json
 
-    from desk_robot import grasp_feedback
-    from desk_robot.virtual_desk import VirtualDeskClock
+    from desk_robot import controller
 
-    # Keep servo dwell and ADC age on one clock regardless of runner scheduling.
-    clock = VirtualDeskClock()
-
-    async def advance(seconds):
-        clock.advance_us(max(1, round(seconds * 1_000_000)))
-        await asyncio.sleep(0)
-
-    monkeypatch.setattr(grasp_feedback, "time", SimpleNamespace(monotonic=lambda: clock.now_s))
-    monkeypatch.setattr(grasp_feedback, "continuous_monotonic", lambda: clock.now_s)
-    monkeypatch.setattr(grasp_feedback, "asyncio", SimpleNamespace(
-        sleep=advance, timeout=asyncio.timeout, CancelledError=asyncio.CancelledError,
-    ))
-
+    clock = simulated_motion_clock
     calibration = json.loads(settings.robots[0].calibration.read_text())
     calibration.update(
         simulation_only=False, hold_seconds=3, robot_id="robot-01",
@@ -4093,13 +4144,13 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     async def status():
         nonlocal lift_polls
         body = await orig_status()
-        head._watchdog(round(time.monotonic() * 1000))
+        head._watchdog(clock.now_ms)
         settled = True
         lift_now = commanded_lift
         if f"lift {up_angle}" in head.commands and head.commands.count(f"lift {up_angle}") >= 1:
             if f"grip {commanded_grip}" != f"grip {open_angle}":
                 lift_polls += 1
-                if slip_phase == "lift_up" and lift_polls < 4:
+                if slip_phase in ("lift_up", "steady_slow_lift") and lift_polls < 4:
                     lift_now = down_angle + 5
                     settled = False
         body["armed"] = head.armed
@@ -4122,6 +4173,25 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
                 lift_cmd_at = clock.now_s
         return receipt
 
+    interval = controller.await_hold_interval
+    hold_started = None
+    hold_completed = False
+    injections = []
+
+    async def observe_interval(seconds, **kwargs):
+        nonlocal hold_started, hold_completed
+        if seconds != calibration["hold_seconds"]:
+            return await interval(seconds, **kwargs)
+        hold_started = clock.now_s
+        try:
+            result = await interval(seconds, **kwargs)
+            hold_completed = True
+            return result
+        finally:
+            hold_started = None
+
+    monkeypatch.setattr(controller, "await_hold_interval", observe_interval)
+
     async def aux_status():
         nonlocal aux_seq, hold_aux_reads, slip_triggered
         aux_seq += 1
@@ -4132,9 +4202,15 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
             if slip_phase == "lift_up" and lift_polls >= 1:
                 adc = 100
                 slip_triggered = True
-            elif slip_phase == "hold_interval" and lift_polls >= 1 and hold_aux_reads >= 6:
+            elif slip_phase == "sixth_read" and lift_polls >= 1 and hold_aux_reads >= 6:
                 adc = 100
                 slip_triggered = True
+            elif slip_phase == "hold_interval" and hold_started is not None:
+                assert clock.now_s > hold_started
+                adc = 100
+                slip_triggered = True
+            if slip_triggered and not injections:
+                injections.append((hold_aux_reads, hold_started is not None))
         return {"robot_id": "robot-01", "force": {
             "jaw_valid": True, "calibrated": False, "adc": [0, adc],
             "jaw_seq": aux_seq, "jaw_age_ms": 0, "boot_id": 1,
@@ -4143,8 +4219,9 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     frames = []
 
     async def wait_for_frame(robot_id, after, *, sources, timeout_s):
+        await asyncio.sleep(0)  # Capture on the next replay tick, after the observation fence.
         frames[:] = [SimpleNamespace(
-            source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
+            source="proactive", jpeg=await head.snapshot(), received_at=clock.now_s,
         )]
         return frames[0]
 
@@ -4162,14 +4239,31 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     try:
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
-        await asyncio.wait_for(c.tasks[job.id], timeout=5)
+        steady = slip_phase in ("steady", "steady_slow_lift")
+        await asyncio.wait_for(c.tasks[job.id], timeout=15 if steady else 5)
         assert lift_cmd_at is not None, (job.error, job.events, head.commands)
         since_lift = clock.now_s - lift_cmd_at
+        assert job._terminal_stop == "acknowledged"
+        assert not c.has_motion_authority(job.robot_id)
+        if steady:
+            assert hold_completed and not injections and not slip_triggered
+            assert since_lift >= calibration["hold_seconds"]
+            assert job.state == "succeeded" and job.result is not None, job.error
+            return
         assert job.state == "failed"
         assert "object_lost" in job.error
-        assert slip_triggered
-        assert hold_aux_reads >= (1 if slip_phase == "lift_up" else 6)
+        assert slip_triggered and not hold_completed
+        assert job.result is None
+        assert any(event.startswith("stop acknowledged;") for event in job.events), job.error
+        stop = c.host_stop_state(job.robot_id)
+        assert stop["state"] == "idle_or_confirmed"
+        assert not stop["motor_authorized"] and not stop["physical_stop_verified"]
+        with capsys.disabled():
+            print("Synthetic slip: phase, sample, inside hold", slip_phase, injections)
         if slip_phase == "hold_interval":
+            assert injections[0][1]
+        assert hold_aux_reads >= (1 if slip_phase == "lift_up" else 6)
+        if slip_phase != "lift_up":
             assert since_lift < calibration["hold_seconds"] - 1.0
         lift_idx = head.commands.index(f"lift {up_angle}")
         assert not any(cmd.startswith("grip ") for cmd in head.commands[lift_idx:])
