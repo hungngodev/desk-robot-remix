@@ -2838,6 +2838,7 @@ async def _equal_revision_requests(tmp_path, monkeypatch):
     probing = False
     probes = []
     note = "The last check was inconclusive: no unique match."
+    finished_note = "I completed the first check: I spotted a blue key."
 
     def model(request):
         if probing:
@@ -2857,6 +2858,8 @@ async def _equal_revision_requests(tmp_path, monkeypatch):
                 look, = rows
                 if look["data"]["visible_matches"] == ["blue key"]:
                     edit["look_call_id"] = look["call_id"]
+                    if case == "finished":
+                        edit["summary"] = finished_note
                 elif case == "noted":
                     assert look["data"]["captured"] and not look["data"]["visible_matches"]
                     edit["summary"] = note
@@ -2864,11 +2867,12 @@ async def _equal_revision_requests(tmp_path, monkeypatch):
         return _say('{"action":"silence"}')
 
     branches, frames = [], []
+    cases = ("hit", "miss", "untried", "noted", "finished")
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
         async with _project_app(settings, token, client) as (rt, _, _, _):
             seed = rt.memory.create_project(_ROBOT, "Patterns", next_experiment="Compare shapes.")
-        for case in ("hit", "miss", "untried", "noted"):
-            hit = case == "hit"
+        for case in cases:
+            hit = case in {"hit", "finished"}
             config = _copy_store(settings, tmp_path / str(len(branches)))
             async with _project_app(config, token, client) as (rt, post, _, projects):
                 await _set_scene(post, "red_tape_blue_keys", hide=() if hit else ("blue keys",))
@@ -2898,8 +2902,22 @@ async def _equal_revision_requests(tmp_path, monkeypatch):
                 await _opportunity(rt)
                 assert await projects() == [saved] and not rt.conversation.speaker.spoken
 
-    assert len(frames) == 4 and all(frame == frames[0] for frame in frames)
-    found, inconclusive, untried, noted = json.loads(json.dumps(probes))
+    assert len(frames) == len(cases) and all(frame == frames[0] for frame in frames)
+    found, inconclusive, untried, noted, finished = json.loads(json.dumps(probes))
+    # The finding is real in both branches. Only the private completion note differs.
+    done = json.loads(finished["messages"][1]["content"])
+    card, = done["active_projects"]
+    assert card["summary"] == finished_note and not card["last_verified_step"]
+    reference, = json.loads(found["messages"][1]["content"])["active_projects"]
+    assert card["observation"]["label"] == reference["observation"]["label"] == "blue key"
+    assert card["summary"] != reference["summary"]
+    card["summary"] = reference["summary"]
+    # Independent camera captures may differ in subsecond acquisition time.
+    stamp = reference["observation"]["observed_at"]
+    assert abs(card["observation"]["observed_at"] - stamp) < 1
+    card["observation"]["observed_at"] = stamp
+    finished["messages"][1]["content"] = json.dumps(done, ensure_ascii=False)
+    assert finished == found
     baseline = json.loads(inconclusive["messages"][1]["content"])["active_projects"][0]
     for arm in (inconclusive, untried):
         item, = json.loads(arm["messages"][1]["content"])["active_projects"]
@@ -2921,7 +2939,7 @@ async def _equal_revision_requests(tmp_path, monkeypatch):
     assert observed["label"] == "blue key" and observed["historical_not_current"]
     found["messages"][1]["content"] = json.dumps(context, ensure_ascii=False)
     assert json.dumps(found, ensure_ascii=False) == json.dumps(inconclusive, ensure_ascii=False)
-    return dict(zip(("hit", "miss", "untried", "noted"), probes, strict=True))
+    return dict(zip(cases, probes, strict=True))
 
 
 async def test_equal_revision_history_forks(tmp_path, monkeypatch, capsys):
@@ -2929,6 +2947,7 @@ async def test_equal_revision_history_forks(tmp_path, monkeypatch, capsys):
     with capsys.disabled():
         same = json.dumps(requests["miss"]) == json.dumps(requests["untried"])
         print("A1 miss vs untried, same request:", same)
+        print("A1 hit vs finished: matched except completion note and capture timestamp")
 
     # Can a second request recover what the first prompt omitted?
     token, _ = _set_env_tokens(monkeypatch)
