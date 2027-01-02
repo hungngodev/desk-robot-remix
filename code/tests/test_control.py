@@ -3956,9 +3956,11 @@ async def test_status_transport_delay_adds_to_ranging_freshness_at_both_gates(
         await coordinator.close()
 
 
-@pytest.mark.parametrize("never_settles", [False, True])
+@pytest.mark.parametrize(
+    "jaw", ["settles", "read_error", "unsettled"], ids=["False", "True", "unsettled"],
+)
 async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
-    settings, tmp_path, never_settles, capsys,
+    settings, tmp_path, jaw, capsys,
 ):
     import json
 
@@ -3997,10 +3999,12 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         grip_now = commanded_grip
         if f"grip {open_angle}" in head.commands and f"lift {down_angle}" not in head.commands:
             open_polls += 1
-            if never_settles:
-                # Simulate frozen/unsettled jaw before timeout/rejection without burning 6s.
+            if jaw == "read_error":
                 raise OperationError("Gripper commanded target not confirmed")
-            if open_polls < 3:
+            if jaw == "unsettled":
+                # Matching angles alone do not establish settlement.
+                settled = False
+            elif open_polls < 3:
                 grip_now = min(120, open_angle + 4)
                 settled = False
             if open_polls <= 3:
@@ -4020,7 +4024,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         if servo:
             trace.append(("attempt", value, open_polls))
         if value == f"lift {down_angle}":
-            assert not never_settles
+            assert jaw == "settles"
             assert open_polls >= 3, "lift down sent before settled open jaw status"
         receipt = await orig_cmd(value)
         if servo:
@@ -4059,12 +4063,17 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     try:
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
-        await asyncio.wait_for(c.tasks[job.id], timeout=6)
+        await asyncio.wait_for(c.tasks[job.id], timeout=12)  # Beyond the 6 s jaw wait.
         with capsys.disabled():
-            print("Synthetic jaw:", never_settles, trace, open_polls, job._terminal_stop)
+            print("Synthetic jaw:", jaw, trace, open_polls, job._terminal_stop)
         assert job.state == "failed"
-        if never_settles:
-            assert "commanded target not confirmed" in job.error
+        assert job._terminal_stop == "acknowledged"
+        if jaw != "settles":
+            if jaw == "read_error":
+                assert "commanded target not confirmed" in job.error
+            else:
+                assert job.error == "TimeoutError"
+                assert trace[-3:] == [("sample", open_angle, open_angle, False)] * 3
             assert open_polls >= 1 and ("returned", f"grip {open_angle}", 0) in trace
             assert not any(row[:2] == ("attempt", f"lift {down_angle}") for row in trace)
             assert f"lift {down_angle}" not in head.commands
