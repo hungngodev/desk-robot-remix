@@ -13,9 +13,10 @@ import re
 import shutil
 import tempfile
 import time
+import wave
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -24,6 +25,7 @@ from desk_robot.config import load_settings
 from desk_robot.json_strict import unique_json_pairs
 from desk_robot.object_detector import select_unique_detection
 from desk_robot.proactive_brain import ActiveToolRegistry, validate_tool_arguments
+from desk_robot.simulator import LocalVirtualSpeaker
 from desk_robot.speech_adapters import (
     ModelDecisionError,
     OllamaChat,
@@ -320,6 +322,103 @@ async def test_private_finish_belongs_only_to_one_fresh_save(tmp_path, monkeypat
         assert len(requests) == (2 if case in ("stale", "existing") else 1)
 
 
+@pytest.mark.parametrize("expired", [False, True])
+async def test_timed_silence_allows_private_reflection(tmp_path, monkeypatch, expired):
+    from types import SimpleNamespace
+
+    import desk_robot.conversation as conversation
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    now = time.time()
+    monkeypatch.setattr(conversation, "time", SimpleNamespace(
+        time=lambda: now, monotonic=time.monotonic,
+    ))
+    roles = []
+
+    def model(request):
+        roles.append(_activity_prompt(request)["role"])
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        state = rt.pet.states[_ROBOT]
+        state.enabled = True
+        rt.pet.set_voice_monitor_ready(True)
+        reply = await ask("quiet-request", "Please be quiet for five minutes")
+        assert reply["action"] == "silence" and not roles
+        assert rt.conversation.timed_quiet_active(_ROBOT) and not state.quiet
+        if expired:
+            now += 301
+        assert rt.conversation.timed_quiet_active(_ROBOT) is not expired
+        await rt.pet._reconsider_activity()
+        if task := rt.pet._speech_tasks.get(_ROBOT):
+            await task
+        assert not rt.conversation.speaker.spoken
+        assert not rt.coordinator.has_motion_authority(_ROBOT)
+        assert roles == ["initiative"], (
+            state.last_activity_decision, state.last_initiative_gate_reason,
+        )
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_owner_pause_during_new_project_synthesis(tmp_path, monkeypatch, stale):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    invitation = "Fancy a puzzle?"
+    handoffs = []
+    started, release = asyncio.Event(), asyncio.Event()
+    wav = BytesIO()
+    with wave.open(wav, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(320))
+
+    def model(request):
+        return _native_project_calls([{
+            "op": "promote_project", "title": "Puzzle",
+            "on_success": {"action": "speak", "text": invitation},
+        }])
+
+    async def synth(request):
+        assert json.loads(request.content)["input"] == invitation
+        started.set()
+        await release.wait()
+        return httpx.Response(200, content=wav.getvalue())
+
+    def submit(rid, key):
+        clip = speaker.take_audio(rid, key, "mac")
+        if clip is not None:
+            handoffs.append(clip)
+            assert speaker.finish_playback(rid, key, "mac", True)
+
+    async with (
+        _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects),
+        httpx.AsyncClient(transport=httpx.MockTransport(synth), trust_env=False) as client,
+    ):
+        speaker = LocalVirtualSpeaker(rt.settings, client)
+        speaker.output = Mock(submit=submit)
+        rt.conversation.speaker = speaker
+        task = asyncio.create_task(_opportunity(rt))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            game, = await projects()
+            assert game["state"] == "active" and game["revision"] == 1
+            try:
+                await post(f"{_API}/projects/{game['id']}", {
+                    "expected_revision": game["revision"] + int(stale), "state": "paused",
+                })
+            except httpx.HTTPStatusError as exc:
+                assert stale and exc.response.status_code == 409
+            else:
+                assert not stale
+        finally:
+            release.set()
+            await task
+        game, = await projects()
+        assert (game["state"], game["revision"]) == (("active", 1) if stale else ("paused", 2))
+        assert handoffs == ([wav.getvalue()] if stale else [])
+        assert speaker.last_playback_confirmed_for(_ROBOT) is stale
+
+
 @pytest.mark.parametrize("cause", ["human", "expired", "missing_receipt"])
 async def test_saved_work_never_licenses_a_retired_reply(tmp_path, monkeypatch, cause):
     token, _ = _set_env_tokens(monkeypatch)
@@ -420,6 +519,45 @@ async def test_idle_status_identifies_the_unsupported_claim(
         assert status["last_activity_decision"] == ("defer" if reason else "speak")
         assert status["activity_silences"] == 0
         assert rt.conversation.speaker.spoken == ([] if reason else [(_ROBOT, invitation)])
+
+
+@pytest.mark.parametrize("same_game", [True, False])
+async def test_sound_respects_owner_project_pause(tmp_path, monkeypatch, same_game):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    roles = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][1]["content"])
+        roles.append(context["role"])
+        if len(roles) > 1:
+            return _say('{"action":"silence"}')
+        return _native_project_calls([{
+            "op": "promote_project",
+            "title": "BLOCK  game" if same_game else "Paper folding",
+            "summary": "Continue the block game." if same_game else "Fold paper.",
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        game = rt.memory.create_project(_ROBOT, "Block game", evidence_source="initiative")
+        await post(f"{_API}/projects/{game.id}", {
+            "state": "paused", "expected_revision": game.revision,
+        })
+        rt.pet.states[_ROBOT].enabled = True
+        rt.pet.set_voice_monitor_ready(True)
+        event = await post(f"{_API}/sound-event", {
+            "kind": "whistle", "description": "A nearby whistle.",
+        })
+        assert event["admitted"]
+        await rt.pet._speech_tasks[_ROBOT]
+        assert roles and set(roles) == {"observation"}
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        rows = await projects()
+        original, = [p for p in rows if p["id"] == game.id]
+        assert (original["state"], original["revision"]) == ("paused", game.revision + 1)
+        others = [(p["title"], p["state"]) for p in rows if p["id"] != game.id]
+        assert others == ([] if same_game else [("Paper folding", "active")])
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -1637,6 +1775,222 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
         })
         assert not (await ask("round", "Another round?"))["text"]
         assert (await ask("new", "Another round?"))["text"] == "Original"
+
+
+@pytest.mark.parametrize("case", [
+    "visible-late-corrected", "hidden-late-corrected",
+    "hidden-reshown-corrected",
+    "hidden-explicit", "hidden-explicit-corrected", "hidden-guessed-corrected",
+    "visible", "hidden", "visible-corrected", "hidden-corrected", "visible-quiet",
+])
+async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, capsys, case):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rounds = []
+    attempts = []
+    edits = []
+    previews = []
+    late = case.endswith("-late-corrected")
+    reshow = case == "hidden-reshown-corrected"
+    title = "Moon puzzle"
+    corrected = case.endswith("-corrected")
+    hidden = case.startswith("hidden")
+    emitted = []
+    supplied = {"hidden-explicit": 1, "hidden-explicit-corrected": 1,
+                "hidden-guessed-corrected": 2}.get(case)
+
+    def model(request):
+        ctx = _activity_prompt(request)
+        rows = ctx.get("tool_results", [])
+        rounds.append([r.get("project_result") for r in rows])
+        if not rows:
+            shown = {p["id"] for p in ctx["active_projects"]}
+            assert (game.id in shown) == (not hidden)
+            return _native_project_calls([{"op": "promote_project", "title": title}])
+        if len(rows) == 1:
+            prior = rows[0]["data"]
+            assert prior["revision"] == 1 and not prior["created"]
+            shown = {p["id"]: p["revision"] for p in ctx["active_projects"]}
+            assert prior["project_id"] == game.id
+            if supplied is not None:
+                assert game.id not in shown and "Keep green." not in request.content.decode()
+            previews.append(shown.get(game.id))
+            if reshow:
+                current = next(p for p in ctx["active_projects"] if p["id"] == game.id)
+                assert (current["revision"], current["summary"]) == (2, "Keep green.")
+                return _native_project_calls([{
+                    "op": "update_project", "project_id": game.id,
+                    "next_experiment": "Compare green shapes.",
+                }], prefix="revise")
+            if shown.get(prior["project_id"], 1) > 1:
+                return _say('{"action":"silence"}')
+            edit = {
+                "op": "update_project", "project_id": prior["project_id"], "summary": "Try blue.",
+            }
+            if supplied is not None:
+                # Only the r1 receipt is visible. Guessing r2 is not seeing r2.
+                edit["expected_revision"] = supplied
+                emitted.append((edit["project_id"], edit["expected_revision"]))
+            if case == "visible-quiet":
+                edit["on_success"] = {"action": "silence"}
+            return _native_project_calls([edit], prefix="revise")
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        game = rt.memory.create_project(_ROBOT, title, "Try red.")
+        if hidden:
+            for i in range(5):
+                rt.memory.create_project(_ROBOT, f"Sketch {i}", reconsider_at=1, now=1)
+        execute = ActiveToolRegistry.execute_batch
+
+        async def correct():
+            await post(f"{_API}/projects/{game.id}", {
+                "expected_revision": 1, "summary": "Keep green.",
+                **({"reconsider_at": 1} if reshow else {}),
+            })
+
+        async def after_lookup(registry, calls, *args, **kwargs):
+            if len(calls) != 1 or calls[0].name != "idea":
+                return await execute(registry, calls, *args, **kwargs)
+            call = calls[0]
+            updating = (
+                call.arguments.get("project_id") == game.id
+                and call.arguments.get("op") == "update_project"
+            )
+            if updating:
+                attempts.append(call.arguments.get("expected_revision"))
+            if late and updating:
+                await correct()
+            results = await execute(registry, calls, *args, **kwargs)
+            found = any(r.project_result == "project_existing" for r in results)
+            if corrected and not late and found:
+                await correct()
+            if updating and not results:
+                assert call.turn_generation != rt.pet.turn_states[_ROBOT].generation
+                edits.append((False, "retired"))
+            elif updating:
+                assert len(results) == 1 and results[0].call_id == call.call_id
+                edits.append((results[0].ok, results[0].project_result))
+            return results
+
+        monkeypatch.setattr(ActiveToolRegistry, "execute_batch", after_lookup)
+        state = await _opportunity(rt)
+        saved = rt.memory.get_project(_ROBOT, game.id)
+        spoken = list(rt.conversation.speaker.spoken)
+
+    async with _authorized_project_session(tmp_path, token, model) as (reopened, _, _, projects):
+        row, = [p for p in await projects() if p["id"] == game.id]
+        observed = (row["summary"], row["revision"], row["next_experiment"])
+        expected = (
+            "Keep green." if corrected else "Try blue.",
+            3 if reshow else 2,
+            "Compare green shapes." if reshow else game.next_experiment,
+        )
+        if case in {"hidden", "hidden-corrected", "hidden-reshown-corrected"}:
+            with capsys.disabled():
+                print(case, "preview", previews, "edit", edits, "reopened", observed)
+        if supplied is not None:
+            assert previews == [None] and emitted == [(game.id, supplied)], (previews, emitted)
+            assert len(attempts) == 1, attempts
+            assert len(edits) == 1 and edits[0][0] is not corrected, edits
+        assert observed == expected, (previews, attempts, edits, observed)
+        assert saved.summary == ("Keep green." if corrected else "Try blue."), (
+            previews, attempts, edits, saved.summary, saved.revision,
+        )
+        if reshow:
+            assert previews == [2], (previews, attempts)
+            assert edits == [(True, "project_updated")]
+            assert (saved.revision, saved.next_experiment) == (3, "Compare green shapes.")
+            assert not spoken
+            return
+        assert saved.revision == 2
+        if late:
+            # A visible owner edit may retire the in-flight turn before a receipt.
+            assert len(attempts) == 1
+            assert edits in ([(False, "retired")], [(False, "project_revision_conflict")])
+            assert not spoken
+            with capsys.disabled():
+                print(case, previews, attempts, edits)
+        elif not corrected:
+            assert edits == [(True, "project_updated")]
+        if case in {"visible", "visible-quiet"}:
+            assert state.last_activity_decision == "tool_only"
+            assert not spoken
+            assert reopened.memory.get_project(_ROBOT, game.id) == saved
+            assert len(rounds) == (2 if case == "visible-quiet" else 3), rounds
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_directed_project_edit_with_sibling_recall(tmp_path, monkeypatch, unavailable):
+    import sqlite3
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts, queries = [], []
+    text = "Find my lamp note and set the Moon chart's next experiment to Sketch the craters."
+    proposed = "Sketch the craters."
+
+    def model(request):
+        ctx = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        prompts.append(ctx)
+        if ctx.get("tool_results"):
+            return _say('{"action":"silence"}')
+        chart, = ctx["active_projects"]
+        return httpx.Response(200, json={"message": {"tool_calls": [
+            {"id": "find", "function": {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "lamp",
+            }}},
+            {"id": "edit", "function": {"name": "idea", "arguments": {
+                "op": "update_project", "project_id": chart["id"],
+                "expected_revision": chart["revision"], "next_experiment": proposed,
+            }}},
+        ]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        chart = rt.memory.create_project(_ROBOT, "Moon chart", "Observe the moon.")
+        assert rt.memory.remember(
+            _ROBOT, "lamp-note", "The lamp is on the shelf.", kind="heard_human",
+            source_robot=_ROBOT, witnessed=True,
+        )
+        search = rt.memory.search
+
+        def lookup(robot_id, query, **kwargs):
+            if query == "lamp":
+                queries.append(query)
+                if unavailable:
+                    raise sqlite3.OperationalError("Search unavailable")
+            return search(robot_id, query, **kwargs)
+
+        monkeypatch.setattr(rt.memory, "search", lookup)
+        result = await ask("craters", text)
+        saved, = await projects()
+        assert saved["revision"] == 2 and saved["next_experiment"] == proposed
+        assert len(prompts) == 2 and queries == ["lamp"]
+        assert prompts[1]["tool_results"] == result["tool_results"]
+        read, edit = result["tool_results"]
+        assert read["name"] == "recall" and read["ok"] is not unavailable
+        if unavailable:
+            assert read["status"] == "failed" and not read["data"]
+        else:
+            episode, = read["data"]["memory_recall"]["episodes"]
+            assert episode["event_id"] == "lamp-note"
+        assert edit["ok"] and edit["project_result"] == "project_updated"
+        assert edit["data"]["project_id"] == chart.id and edit["data"]["revision"] == 2
+        retry = await ask("craters", text)
+        assert not retry["text"] and not retry["tool_results"]
+        assert len(prompts) == 2 and await projects() == [saved]
+        corrected = rt.memory.update_project(
+            _ROBOT, chart.id, 2, next_experiment="Track the phases.",
+        )
+
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, ask, projects):
+        await ask("craters", text)
+        kept, = await projects()
+        assert len(prompts) == 2 and kept["revision"] == corrected.revision
+        assert kept["next_experiment"] == corrected.next_experiment
+        await ask("new-request", text)
+        fresh, = await projects()
+        assert fresh["revision"] == corrected.revision + 1 and fresh["next_experiment"] == proposed
 
 
 @pytest.mark.parametrize("expected", [None, 2])
