@@ -12,7 +12,8 @@ RID = "robot-01"
 
 
 @pytest.mark.parametrize(
-    "replay", ["valid-cache", "actual-recovery", "invalid-cache"],
+    "replay", ["valid-cache", "actual-recovery", "invalid-cache",
+               "wrap-stale", "wrap-current"],
 )
 async def test_old_cap_fault_cannot_mask_second_contact(tmp_path, monkeypatch, replay):
     settings = _make_settings(tmp_path)
@@ -62,36 +63,49 @@ async def test_old_cap_fault_cannot_mask_second_contact(tmp_path, monkeypatch, r
         assert raw["imu"]["boot_id"] == head.world.body_boot
         await consume(name)
 
+    def ids():
+        return {m.event_id for m in memory.recent(RID) if m.kind == "petting_zone"}
+
     try:
-        await fresh("baseline", 0, True, 8)
-        await fresh("old-real-fault", 0, False, 8)
-        await fresh("recovered", 0, True, 8)
-        await fresh("first-tap", 1, True, 9)
-        await fresh("first-release", 0, True, 9)
-        first_ids = {m.event_id for m in memory.recent(RID) if m.kind == "petting_zone"}
-        assert len(first_ids) == 1 and state.last_cap_events == 9
+        # Same boot. A genuine outage preserves the counter in BodyControl.
+        wrap = replay.startswith("wrap-")
+        before, first, second = (0xffffffff, 0, 1) if wrap else (8, 9, 10)
+        await fresh("baseline", 0, True, before)
+        await fresh("old-real-fault", 0, False, before)
+        await fresh("recovered", 0, True, before)
+        await fresh("first-tap", 4 if wrap else 1, True, first)
+        await fresh("first-release", 0, True, first)
+        first_ids = ids()
+        assert len(first_ids) == 1 and state.last_cap_events == first
         if replay == "valid-cache":
             await cached("cache-valid", "baseline")
-        elif replay == "actual-recovery":
-            # A genuinely new same-count fault leaves no known contact before
-            # a fresh recovery baseline, then a separately counting new tap.
-            await fresh("new-real-fault", 0, False, 9)
-            await fresh("new-recovery", 0, True, 9)
+        elif replay in {"actual-recovery", "wrap-current"}:
+            await fresh("new-real-fault", 0, False, first)
+            if not wrap:
+                await fresh("new-recovery", 0, True, first)
+            # In wrap-current the body acquired a healthy 0 between host
+            # polls. The host sees contact 1 as its first recovery baseline.
         else:
             await cached("cache-invalid", "old-real-fault")
-        assert {m.event_id for m in memory.recent(RID) if m.kind == "petting_zone"} == first_ids
-        # The second tap is a new sensor edge after valid release, not a
-        # guessed event during an outage, and has a strictly higher count.
-        await fresh("second-tap", 2, True, 10)
-        second_ids = {m.event_id for m in memory.recent(RID) if m.kind == "petting_zone"}
+        assert ids() == first_ids
+        await fresh("second-tap", 1 if wrap else 2, True, second)
+        second_ids = ids()
         await cached("second-repeat", "second-tap")
-        await fresh("second-release", 0, True, 10)
-        ids = {m.event_id for m in memory.recent(RID) if m.kind == "petting_zone"}
-        assert state.last_cap_events == 10 and first_ids <= ids
+        await fresh("second-release", 0, True, second)
+        assert ids() == second_ids and first_ids <= second_ids
+        assert state.last_cap_events == second
+        if wrap:
+            await fresh("third-tap", 2, True, 2)
+            third_ids = ids()
+            await cached("third-repeat", "third-tap")
+            await fresh("third-release", 0, True, 2)
+            assert state.last_cap_events == 2
+            assert ids() == third_ids and second_ids < third_ids
+            assert len(third_ids - second_ids) == 1
         assert len(reads) == len(trace) and not rt.coordinator.has_motion_authority(RID)
         assert not rt.conversation.speaker.spoken
         print("S13_COUNTER", replay, trace)
-        assert ids == second_ids and len(ids) == 2
+        assert len(second_ids) == (1 if replay == "wrap-current" else 2)
     finally:
         state.enabled = False
         await rt.close()
