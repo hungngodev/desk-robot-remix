@@ -803,8 +803,9 @@ async def test_current_look_does_not_backdate_a_sighting(tmp_path, monkeypatch, 
             assert [e["event_id"] for e in episodes] == (["key-note"] if yesterday else [])
             assert data["recall"]["memory_recall"]["matched"] is yesterday
             assert not await projects() and not rt.coordinator.has_motion_authority(_ROBOT)
-            assert (answer["text"] == claim) is yesterday
-            assert ((_ROBOT, claim) in rt.conversation.speaker.spoken) is yesterday
+            returned = answer["text"] == claim
+            spoken = (_ROBOT, claim) in rt.conversation.speaker.spoken
+            assert (returned, spoken) == (yesterday, yesterday), (returned, spoken)
 
 
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
