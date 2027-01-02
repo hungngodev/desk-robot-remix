@@ -1865,6 +1865,20 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
         monkeypatch.setattr(ActiveToolRegistry, "execute_batch", after_lookup)
         state = await _opportunity(rt)
         saved = rt.memory.get_project(_ROBOT, game.id)
+        spoken = list(rt.conversation.speaker.spoken)
+
+    async with _authorized_project_session(tmp_path, token, model) as (reopened, _, _, projects):
+        row, = [p for p in await projects() if p["id"] == game.id]
+        observed = (row["summary"], row["revision"], row["next_experiment"])
+        expected = (
+            "Keep green." if corrected else "Try blue.",
+            3 if reshow else 2,
+            "Compare green shapes." if reshow else game.next_experiment,
+        )
+        if case in {"hidden", "hidden-corrected", "hidden-reshown-corrected"}:
+            with capsys.disabled():
+                print(case, "preview", previews, "edit", edits, "reopened", observed)
+        assert observed == expected, (previews, attempts, edits, observed)
         assert saved.summary == ("Keep green." if corrected else "Try blue."), (
             previews, attempts, edits, saved.summary, saved.revision,
         )
@@ -1872,25 +1886,23 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             assert previews == [2], (previews, attempts)
             assert edits == [(True, "project_updated")]
             assert (saved.revision, saved.next_experiment) == (3, "Compare green shapes.")
-            assert not rt.conversation.speaker.spoken
+            assert not spoken
             return
         assert saved.revision == 2
         if late:
             # A visible owner edit may retire the in-flight turn before a receipt.
             assert len(attempts) == 1
             assert edits in ([(False, "retired")], [(False, "project_revision_conflict")])
-            assert not rt.conversation.speaker.spoken
+            assert not spoken
             with capsys.disabled():
                 print(case, previews, attempts, edits)
         elif not corrected:
             assert edits == [(True, "project_updated")]
         if case in {"visible", "visible-quiet"}:
             assert state.last_activity_decision == "tool_only"
-            assert not rt.conversation.speaker.spoken
-    if case in {"visible", "visible-quiet"}:
-        async with _authorized_project_session(tmp_path, token, model) as (reopened, _, _, _):
+            assert not spoken
             assert reopened.memory.get_project(_ROBOT, game.id) == saved
-        assert len(rounds) == (2 if case == "visible-quiet" else 3), rounds
+            assert len(rounds) == (2 if case == "visible-quiet" else 3), rounds
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
