@@ -52,7 +52,8 @@ EXPECTED = {
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args])
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
+    return subprocess.check_output(["git", *args], env=env)
 
 
 def check_sources():
@@ -75,20 +76,22 @@ def pytest_sessionfinish(session, exitstatus):
         check_sources()
 
 
-def main():
+def run_sets(base, out, groups):
     if sys.version_info[:2] != (3, 11) or not __debug__:
         raise SystemExit("Use the locked Python 3.11 Lab environment with assertions on")
-    out = Path(sys.argv[1]).resolve()
+    results = {}
     out.mkdir(exist_ok=False)
-    seen, failures = set(), set()
+    seen = set()
     counts = (6, 8, 15, 5, 8, 8, 11, 66)
     with (out / "cases.tsv").open("w") as fp:
         writer = csv.writer(fp, delimiter="\t")
         writer.writerow(["set", "base", "donor", "node", "result", "first_error"])
         for i, (name, sha, expr) in enumerate(SETS, 1):
+            if i not in groups:
+                continue
             with tempfile.TemporaryDirectory() as root:
                 subprocess.run(["tar", "-xf", "-", "-C", root], check=True,
-                               input=git("archive", BASE))
+                               input=git("archive", base))
                 code = Path(root) / "code"
                 path = "tests/" + name
                 (code / path).write_bytes(git("show", sha + ":code/" + path))
@@ -122,14 +125,19 @@ def main():
                 for node, case in zip(nodes, cases, strict=True):
                     assert case.find("error") is None and case.find("skipped") is None
                     fail = case.find("failure")
-                    if fail is not None:
-                        failures.add(case.get("name"))
-                    writer.writerow([i, BASE, sha, node, "PASS" if fail is None else "FAIL",
+                    results[node] = "PASS" if fail is None else "FAIL"
+                    writer.writerow([i, base, sha, node, results[node],
                                      "" if fail is None else fail.get("message").splitlines()[0]])
                 fp.flush()
                 print(i, len(nodes), sum(t.find("failure") is not None for t in cases), flush=True)
+    return results
+
+
+def main():
+    results = run_sets(BASE, Path(sys.argv[1]).resolve(), range(1, len(SETS) + 1))
+    failures = {node.split("::", 1)[1] for node, result in results.items() if result == "FAIL"}
     print("failure ID delta:", sorted(EXPECTED ^ failures))
-    assert len(seen) == 127 and failures == EXPECTED
+    assert len(results) == 127 and failures == EXPECTED
     print("Reproduced the expected red baseline; not a product pass.")
 
 
