@@ -9,7 +9,7 @@ from desk_robot.virtual_desk import DeskObstacle, HonestDeskVision
 from test_desk_lab import _interactive_pickup
 
 
-@pytest.mark.parametrize("case", ["loaded", "empty", "stale", "slip"])
+@pytest.mark.parametrize("case", ["loaded", "empty", "stale", "repeat", "slip"])
 async def test_pickup_status_distinguishes_loss_from_no_contact(tmp_path, monkeypatch, case):
     pet, head, app = _interactive_pickup(tmp_path, monkeypatch, "desk")
     world = head.world
@@ -31,9 +31,15 @@ async def test_pickup_status_distinguishes_loss_from_no_contact(tmp_path, monkey
         packet = await read()
         force = packet["force"]
         raised = "lift 110" in head.commands
-        if raised and case == "stale":
+        if raised and case in {"stale", "repeat"}:
             assert world.held_object == label
-            force.update(jaw_age_ms=500, jaw_valid=False, valid=False)
+            assert samples and not samples[-1][0] and samples[-1][2] >= 2400
+            if case == "stale":
+                force.update(jaw_age_ms=500, jaw_valid=False, valid=False)
+            else:
+                assert force["jaw_valid"] and force["jaw_age_ms"] < 500
+                assert force["jaw_seq"] != samples[-1][1]
+                force["jaw_seq"] = samples[-1][1]
             force["adc"][1] = 120
         samples.append((raised, force["jaw_seq"], force["adc"][1], force["jaw_valid"]))
         return packet
@@ -59,7 +65,10 @@ async def test_pickup_status_distinguishes_loss_from_no_contact(tmp_path, monkey
             assert samples[-1][2] < 2400 and samples[-1][3] == (case != "stale")
             if case != "empty":
                 assert any(not up and raw >= 2400 and valid for up, _, raw, valid in samples)
-                assert samples[-1][0] and samples[-1][1] != samples[-2][1]
+                assert samples[-1][0]
+                assert (samples[-1][1] == samples[-2][1]) == (case == "repeat")
+                assert world.held_object == (None if case == "slip" else label)
+        assert job._terminal_stop == "acknowledged"
         assert status["object_lost"] is (case == "slip")
     finally:
         await app.close()
@@ -129,6 +138,7 @@ async def test_same_color_substitute_at_jaw_close(tmp_path, monkeypatch, case):
             # Identical observed cue, same force, and same surface point cannot distinguish
             # the instance. This is a category-level acceptance, not identity verification.
             assert job.state == "succeeded", job.error
+            assert job.result["target"] == "key" and job.result["color"] == "red"
             assert job.result["placed_visually_verified"]
             assert not job.result["physical_acceptance_pass"]
             assert world.held_object is None and "lift 110" in head.commands
