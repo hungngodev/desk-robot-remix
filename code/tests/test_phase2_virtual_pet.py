@@ -1823,3 +1823,90 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
             hub.ingest_frame(rid, _make_jpeg(), source="webcam")
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("same_tile", [False, True], ids=["moved", "same"])
+async def test_new_visual_reminder_after_region_repeats(tmp_path, same_tile):
+    import time
+
+    from desk_robot.multimodal import CameraFrameHub
+    from test_phase1_brain_reconciliation import _make_pet
+
+    def frame(box=None):
+        image = Image.new("RGB", (128, 96), "white")
+        if box:
+            image.paste((100, 0, 0), box)
+        out = BytesIO()
+        image.save(out, "JPEG", quality=94)
+        return out.getvalue()
+
+    blank = frame()
+    left, right = frame((6, 6, 26, 26)), frame((102, 70, 122, 90))
+    rid = "robot-01"
+    ready, resume = asyncio.Event(), asyncio.Event()
+    compared = []
+
+    async def wait_frame(robot, after, *, timeout_s):
+        ready.set()
+        await resume.wait()
+        resume.clear()
+
+    async def compare(before, after):
+        # Only the third transition has an eligible synthetic discovery.
+        compared.append(after)
+        if len(compared) == 3:
+            return vision.SceneChange(
+                "key", "The red keys are on the desk.", .97,
+                sighting="discovery", subject="red keys",
+            )
+        return None
+
+    async def silent(context, available_tools, *, turn_generation=0):
+        return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    _, memory, heads, speaker, _, pet = _make_pet(tmp_path, chat=SimpleNamespace(decide=silent))
+    hub = CameraFrameHub(list(heads))
+    pet.scene = SimpleNamespace(compare=compare)
+    pet.multimodal = SimpleNamespace(
+        hub=hub, stream_owns_camera=lambda robot: True, wait_for_proactive_frame=wait_frame,
+    )
+    state = pet.states[rid]
+
+    async def batch(*frames):
+        ready.clear()
+        for jpeg in frames:
+            stamp = time.monotonic()
+            frame_sent = hub.offer(rid, jpeg, stamp, source="proactive")
+        resume.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        assert state.last_error is None and state.last_scene_frame_at == stamp
+        return frame_sent.jpeg
+
+    state.enabled = True
+    hub.begin_pet_observation(rid, time.monotonic())
+    observer = asyncio.create_task(pet._observe(rid, state.generation))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        first = await batch(blank, left, left)
+        empty = await batch(blank, blank)
+        assert compared == [first, empty] and not speaker.spoken
+        item = memory.create_standing_intent(rid, "virtual", "red keys", "Pack the spare fob.")
+        returned = left if same_tile else right
+        latest = await batch(returned, returned)
+        assert (latest == first) is same_tile
+        tasks = list(pet._owned_task_meta)
+        if pet._speech_task is not None:
+            tasks.append(pet._speech_task)
+        if tasks:
+            await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        end = memory.get_standing_intent(item.id)
+        assert len(compared) == 3, (
+            len(compared), state.gate.last_is_recurring_nuisance, state.events, end.state,
+        )
+        assert compared[-1] == latest and state.events == 1
+        assert end.state == "delivered" and end.delivery_count == 1
+        assert speaker.spoken == [(rid, item.message)]
+    finally:
+        observer.cancel()
+        await asyncio.gather(observer, return_exceptions=True)
+        await pet.close()
