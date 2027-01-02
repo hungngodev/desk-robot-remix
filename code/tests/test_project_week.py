@@ -1062,17 +1062,35 @@ async def test_project_selects_one_observed_subject_from_a_survey(
             red = next(hit for hit in hits if hit.observed_label == "red key")
             monkeypatch.setattr(vision, "survey", AsyncMock(return_value=[*hits, red]))
         before = await projects()
-        await _opportunity(rt)
+        *_, measured = await _measure_activity(rt, desk=False)
         after = await projects()
+        assert not rt.conversation.speaker.spoken
         if choice in {"red key", "blue key"}:
             project, = after
             assert received == [True] and project["observed_label"] == choice
             assert project["revision"] == (1 if new else 2)
             assert project["last_verified_step"] == ""
+            if not new:
+                edit, = [row["edit"] for row in measured if "edit" in row]
+                assert edit["observed_label"] == choice
+            prior = {row["id"]: row for row in before}
+            actual = _observation_trace({}, measured, prior, after)
+            assert actual["stored_observations"] == [["Colors", choice, True]]
+            # Both were visible. Only the selected one was recorded by this edit.
+            unselected = "blue key" if choice == "red key" else "red key"
+            swapped = dict(after[0], observed_label=unselected)
+            other = _observation_trace({}, measured, prior, [swapped])
+            assert other["stored_observations"] == [["Colors", unselected, False]]
+            recorded, = [row for row in measured if "selected_label" in row]
+            assert recorded["selected_label"] == choice
+            mismatched = [
+                dict(row, selected_label=unselected) if row is recorded else row for row in measured
+            ]
+            wrong = _observation_trace({}, mismatched, prior, after)
+            assert wrong["stored_observations"] == [["Colors", choice, False]]
         else:
             assert after == before
             assert received == [False]
-        assert not rt.conversation.speaker.spoken
 
 
 @pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
@@ -1223,7 +1241,7 @@ async def test_new_project_can_keep_only_its_verified_origin(tmp_path, monkeypat
                 monkeypatch.setattr(rt.memory, "create_project", revoke)
             await _set_scene(post, hide=() if case == "ambiguous" else ("blue keys",))
             before = await projects()
-            await _opportunity(rt)
+            *_, measured = await _measure_activity(rt, desk=False)
             after = await projects()
             if case != "fresh":
                 assert after == before
@@ -1237,9 +1255,16 @@ async def test_new_project_can_keep_only_its_verified_origin(tmp_path, monkeypat
             event = project["source_event_id"]
             assert event and receipts[-1]["project_result"] == "project_created"
             assert receipts[-1]["data"]["observation_recorded"] is True
-            trace = _observation_trace({}, receipts, {}, after)
+            trace = _observation_trace({}, measured, {}, after)
             assert trace["stored_observations"] == [["Object study", "red key", True]]
             assert not trace["confirmed_rechecks"]
+            other = dict(project, source_event_id="other", observation_event_id="other")
+            wrong = _observation_trace({}, measured, {}, [other])
+            assert wrong["stored_observations"] == [["Object study", "red key", False]]
+            # Mutate only the claimed accomplishment, preserving actual sighting receipts.
+            invented = dict(project, last_verified_step="The key opens the lock.")
+            with pytest.raises(AssertionError):
+                _observation_trace({}, measured, {}, [invented])
         async with _project_app(settings, token, client) as (rt, post, _, projects):
             assert await projects() == after
             await post(f"{_API}/forget", {"event_ids": [event]})
@@ -1407,18 +1432,74 @@ async def test_pending_project_edit_cannot_restore_forgotten_view(
         assert not receipts
 
 
-@pytest.mark.parametrize("elapsed,ttl", [(900, None), (86460, 172800)])
+@pytest.mark.parametrize("seed", ["owner", "initiative"])
+async def test_scheduled_promotion_preserves_the_idea_origin(tmp_path, monkeypatch, seed):
+    token, _ = _set_env_tokens(monkeypatch)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    thought = "Compare the shadows of the two pencils."
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if rows := context.get("tool_results"):
+            row, = rows
+            assert row["ok"] and row["name"] == "idea"
+            receipts.append(row["data"])
+            return _say('{"action":"silence"}')
+        if not receipts:
+            assert context["role"] == ("human" if seed == "owner" else "initiative")
+            return _native_project_calls([{"op": "save", "summary": thought, "ttl_s": 172800}])
+        assert context["role"] == "initiative" and "text" not in context
+        idea, = context["ideas"]
+        assert idea["id"] == original.id and idea["summary"] == thought
+        return _native_project_calls([{
+            "op": "promote_project", "idea_id": idea["id"], "title": "Shadow study",
+            "summary": thought, "next_experiment": "Compare the lengths.",
+        }])
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, projects):
+        if seed == "owner":
+            await ask("owner-seed", f"Save this idea: {thought}")
+        else:
+            await _opportunity(rt)
+        original, = rt.memory.list_active_ideas(_ROBOT)
+        assert original.source_event_id
+        assert (original.source_event_id == "owner-seed") == (seed == "owner")
+        assert receipts[0]["idea_id"] == original.id and original.expires_at == now + 172800
+        assert not await projects()
+
+    now += 86460
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        await _opportunity(rt)
+        game, = await projects()
+        assert len(receipts) == 2 and receipts[1]["created"]
+        assert game["id"] == receipts[1]["project_id"] and game["revision"] == 1
+        assert game["origin_idea_id"] == original.id and game["summary"] == thought
+        assert game["source_event_id"] and game["source_event_id"] != original.source_event_id
+        assert game["evidence_source"] == "initiative" and not game["observed_label"]
+        assert not rt.conversation.speaker.spoken and not rt.coordinator.jobs
+
+    now += 86400
+    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+        assert await projects() == [game]
+
+
+@pytest.mark.parametrize("elapsed,ttl,rewrite", [
+    (900, None, False), (900, None, True), (86460, 172800, False),
+])
 async def test_resume_saved_thought_and_advance_from_its_receipts(
-    tmp_path, monkeypatch, elapsed, ttl,
+    tmp_path, monkeypatch, elapsed, ttl, rewrite,
 ):
     token, _ = _set_env_tokens(monkeypatch)
     now = time.time()
     monkeypatch.setattr(time, "time", lambda: now)
     thought = "Try a different clue for each desk puzzle. " * 4 + "Start with the violet key."
-    contexts = []
+    contexts, systems = [], []
 
     def model(request):
         body = json.loads(request.content)
+        systems.append(body["messages"][0]["content"])
         ctx = json.loads(body["messages"][-1]["content"])
         tools = {t["function"]["name"]: t["function"] for t in body["tools"]}
         if idea_tool := tools.get("idea"):
@@ -1460,8 +1541,14 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
             }], prefix="advance")
         return _say('{"action":"silence"}')
 
-    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+        old = "A playful garden explorer."
+        preference = "Use short sentences."
+        profile = await post(f"{_API}/behavior", {
+            "expected_revision": 0, "character": old, "preferences": [preference],
+        })
         await _opportunity(rt)
+        assert old in systems[0] and preference in systems[0]
         assert not await projects()
         original, = rt.memory.list_active_ideas(_ROBOT)
     now += elapsed
@@ -1469,10 +1556,59 @@ async def test_resume_saved_thought_and_advance_from_its_receipts(
         await _opportunity(rt)
         assert contexts[2]["ideas"][0]["summary"] == thought
         assert not rt.conversation.speaker.spoken
-    async with _authorized_project_session(tmp_path, token, model) as (_, _, _, projects):
+    async with _authorized_project_session(tmp_path, token, model) as (_, post, _, projects):
         game, = await projects()
         assert game["origin_idea_id"] == original.id and game["revision"] == 2
         assert game["next_experiment"] == "Compare shapes." and not game["last_verified_step"]
+
+        progress = "Finished the violet puzzle."
+        await post(f"{_API}/projects/{game['id']}", {
+            "expected_revision": game["revision"], "last_verified_step": progress,
+            "evidence_source": "owner",
+        })
+        saved, = await projects()
+        character = "A thoughtful cloud watcher."
+        assert character not in systems[-1]
+        await post(f"{_API}/behavior", {
+            "character": character, "expected_revision": profile["revision"],
+            "preferences": profile["preferences"],
+        })
+
+    now += 86400
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
+        assert await projects() == [saved]
+        before = len(contexts)
+        await _opportunity(rt)
+        assert character in systems[before] and old not in systems[before]
+        assert preference in systems[before]
+        offered, = contexts[before]["active_projects"]
+        assert offered["id"] == saved["id"] and offered["revision"] == saved["revision"]
+        assert offered["last_verified_step"] == progress
+        assert offered["next_experiment"] == "Compare shapes."
+        assert offered["summary"] == thought
+        assert original.source_event_id and original.source_event_id != game["source_event_id"]
+        independent = "Keep the puzzle rules on the board."
+        if rewrite:
+            await post(f"{_API}/projects/{game['id']}", {
+                "expected_revision": offered["revision"], "summary": independent,
+            })
+        removed = await post(f"{_API}/forget", {"event_ids": [original.source_event_id]})
+        assert removed["ideas_deleted"] == 1
+
+    now += 86400
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        retained, = await projects()
+        before = len(contexts)
+        await _opportunity(rt)
+        current, = contexts[before]["active_projects"]
+        assert current["revision"] == retained["revision"]
+        for row in (retained, current):
+            assert row["state"] == "active" and row["id"] == game["id"]
+            assert row["last_verified_step"] == progress
+            assert row["next_experiment"] == "Compare shapes."
+            if rewrite:
+                assert row["summary"] == independent
+        assert "violet key" not in (retained["summary"] + " " + current["summary"]).casefold()
 
 
 @pytest.mark.parametrize("forget", ["thought", "unrelated"])
@@ -1758,9 +1894,13 @@ def _response_kind(message):
             args = fn.get("arguments")
             if fn.get("name") == "stay_silent" and args == {}:
                 return "explicit_silence"
-            if (fn.get("name") == "idea" and isinstance(args, dict)
-                    and args.get("on_success") == {"action": "silence"}):
-                return "conditional_silence"
+            if fn.get("name") == "idea":
+                try:
+                    idea, = OllamaChat._parse_native_tool_calls(calls, ("idea",), 0)
+                except ModelDecisionError:
+                    return "native_call"
+                if idea.arguments.get("on_success") == {"action": "silence"}:
+                    return "conditional_silence"
         return "native_call"
     text = (message.get("content") or "").strip()
     if not text:
@@ -1799,11 +1939,17 @@ async def _score_view(rt, jpeg):
     }
 
 
-def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
-    old = dict(
-        id="quiz", title="Quiz", revision=1, source_event_id="origin", last_verified_step="",
-        observation_event_id="old", observed_at=100, observed_label="red key",
+def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged(tmp_path):
+    from dataclasses import asdict
+
+    from desk_robot.memory import MemoryStore
+
+    store = MemoryStore(tmp_path, [_ROBOT])
+    seed = store.create_project(
+        _ROBOT, "Quiz", project_id="quiz", source_event_id="old",
+        desk_observation=lambda: ("red key", 100.0),
     )
+    old = asdict(seed)
     first = {"active_projects": [dict(old, observation={
         "label": "red key", "observed_at": 100, "historical_not_current": True,
     })]}
@@ -1811,23 +1957,56 @@ def test_recheck_requires_a_new_capture_even_when_the_label_is_unchanged():
         {"name": "look", "ok": True, "data": {
             "captured": True, "target": "red key", "visible_matches": ["red key"],
         }},
-        {"name": "idea", "ok": True, "project_result": "project_updated", "data": {
+        {"name": "idea", "ok": True, "project_result": "project_updated", "event": "new", "data": {
             "project_id": "quiz", "revision": 2, "observation_recorded": True,
         }},
     ]
     current = dict(old, revision=2, observation_event_id="new")
 
-    def rechecks(at, window=(199, 201)):
-        trace = _observation_trace(
-            first, receipts, {"quiz": old}, [dict(current, observed_at=at)], window,
+    def score(at=200, window=(199, 201), *, look=None, **edit):
+        capture, save = receipts
+        if look is not None:
+            capture = dict(capture, data={**capture["data"], **look})
+        return _observation_trace(
+            first, [capture, save], {"quiz": old}, [dict(current, observed_at=at, **edit)], window,
         )
-        return trace["confirmed_rechecks"]
 
-    assert rechecks(200) == ["red key"]
-    assert not rechecks(100)
-    assert not rechecks(150)
-    assert not rechecks(202)
-    assert not rechecks(200, None)
+    assert score()["confirmed_rechecks"] == ["red key"]
+    assert score(look={"target": "My red keys"})["confirmed_rechecks"] == ["red key"]
+    for at, window in ((100, (199, 201)), (150, (199, 201)), (202, (199, 201)), (200, None)):
+        assert not score(at, window)["confirmed_rechecks"], (at, window)
+
+    # Changing the subject can be a valid new observation, not a recheck of the key.
+    other = score(
+        look={"target": "blue block", "visible_matches": ["blue block"]},
+        observed_label="blue block",
+    )
+    assert other["stored_observations"] == [["Quiz", "blue block", True]]
+    assert not other["confirmed_rechecks"]
+    # A summary edit advances the project, not the retained sighting.
+    found = store.update_project(
+        _ROBOT, seed.id, seed.revision, source_event_id="new",
+        desk_observation=lambda: ("red key", 200.0),
+    )
+    store.update_project(_ROBOT, found.id, found.revision, summary="Owner note")
+    saved = MemoryStore(tmp_path, [_ROBOT]).get_project(_ROBOT, seed.id)
+    assert saved.revision == 3 and saved.summary == "Owner note"
+    assert (saved.observation_event_id, saved.observed_label, saved.observed_at) == (
+        "new", "red key", 200.0,
+    )
+    retained = _observation_trace(first, receipts, {seed.id: old}, [asdict(saved)], (199, 201))
+    assert retained["confirmed_rechecks"] == ["red key"]
+    assert retained["stored_observations"] == [["Quiz", "red key", True]]
+    for revision in (2, 3):
+        replaced = score(revision=revision, observation_event_id="other")
+        assert replaced["stored_observations"] == [["Quiz", "red key", False]]
+        assert not replaced["confirmed_rechecks"]
+    repeated = score(observation_event_id="old")
+    assert not repeated["confirmed_rechecks"] and not repeated["stored_observations"]
+
+    # A claimed save without a capture is inconsistent.
+    with pytest.raises(AssertionError):
+        score(look={"captured": False})
 
 
 def _observation_trace(first, receipts, previous, current, capture_window=None):
@@ -1847,7 +2026,8 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
             prior_labels[project["id"]] = prior["label"]
             history.append([project["title"], prior["label"]])
     confirmed = {
-        (r["data"]["project_id"], r["data"]["revision"]) for r in receipts
+        (r["data"]["project_id"], r.get("event"), r["data"]["revision"], r.get("selected_label"))
+        for r in receipts
         if r.get("project_result") in ("project_created", "project_updated") and r["ok"]
         and r["data"].get("observation_recorded")
     }
@@ -1865,7 +2045,13 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
         else:
             assert project["source_event_id"] == event and project["revision"] == 1
             assert not project["last_verified_step"]
-        acknowledged = (project["id"], project["revision"]) in confirmed
+        acknowledged = any(
+            pid == project["id"] and old.get("revision", 0) < revision <= project["revision"]
+            and origin == event
+            and (revision == project["revision"] or len(looks) == 1)
+            and (selected is None or selected == label)
+            for pid, origin, revision, selected in confirmed
+        )
         if acknowledged:
             assert any(
                 data.get("visible_matches") == [label] or label in data.get("selectable_labels", [])
@@ -1996,8 +2182,21 @@ async def _measure_activity(rt, *, desk):
     async def capture(registry, calls, turn, *args, **kwargs):
         results = await execute(registry, calls, turn, *args, **kwargs)
         if turn.robot_id == _ROBOT and turn.role == "initiative":
+            # Only the first call owns an ID. A refused duplicate may precede its receipt.
+            submitted = {}
+            for call in calls:
+                submitted.setdefault(call.call_id, call.arguments)
             for result in results:
                 row = {"name": result.name, "ok": result.ok, "data": result.data}
+                if result.ok and result.data.get("observation_recorded"):
+                    row["event"] = turn.source_event_id
+                    # An explicit selector is exact in _ProjectLook.select; storage strips it.
+                    selected = submitted[result.call_id].get("observed_label")
+                    row["selected_label"] = selected.strip() if selected is not None else None
+                if result.ok and result.project_result == "project_updated":
+                    edit = submitted.pop(result.call_id)
+                    assert edit["project_id"].strip() == result.data["project_id"]
+                    row["edit"] = edit
                 if result.project_result:
                     row["project_result"] = result.project_result
                 receipts.append(row)
@@ -2155,6 +2354,22 @@ def _model_timing(start_ns, end_ns, reply):
     return {**row, "completed": True}
 
 
+@pytest.mark.parametrize("fields", [{"done": False}, {"done_reason": "length"}])
+async def test_week_rejects_partial_silence(tmp_path, monkeypatch, capsys, fields):
+    def model(request):
+        return httpx.Response(200, json={
+            "message": {"content": '{"action":"silence"}'}, "eval_duration": 2_000_000, **fields,
+        })
+
+    with pytest.raises(AssertionError, match="ModelDecisionError"):
+        await _week(tmp_path, monkeypatch, httpx.MockTransport(model), owner=False)
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    failed, = [row for row in rows if "response" in row]
+    assert failed["response"] == "invalid_response" and failed["completed"] is False
+    assert failed["eval_ms"] == 2 and failed["finish"] == fields.get("done_reason")
+    assert not any("silent_without_tools_days" in row for row in rows)
+
+
 def test_week_timing_separates_partial_requests_and_unreported_phases():
     assert _model_timing(100, 2_500_100, None) == {"elapsed_ms": 2.5, "completed": False}
     assert _model_timing(100, 2_500_100, {
@@ -2195,7 +2410,6 @@ async def _week(
     monkeypatch.setattr(time, "localtime", lambda t=None: localtime(t if t is not None else now))
     prompts, responses, offered, requests = [], [], [], []
     model_calls = {}
-    edits = []
 
     async def observe(request):
         if request.method != "POST":
@@ -2215,20 +2429,37 @@ async def _week(
             print(json.dumps({"provider_error": response.status_code}), flush=True)
             return
         await response.aread()
+        start, _ = model_calls[response.request]
+        end = time.monotonic_ns()
+        try:
+            message = OllamaChat._extract_chat_message(
+                response, api_format="ollama", error_cls=ModelDecisionError,
+            )
+        except ModelDecisionError:
+            # Preserve the failed attempt without crediting its inner draft.
+            try:
+                raw = response.json()
+            except (ValueError, RecursionError):
+                raw = None
+            partial = raw if isinstance(raw, dict) else {}
+            timing = _model_timing(start, end, partial)
+            timing["completed"] = False
+            model_calls[response.request] = (start, timing)
+            responses.append("invalid_response")
+            print(json.dumps({
+                "response": responses[-1], "finish": partial.get("done_reason"), **timing,
+            }), flush=True)
+            return
         reply = response.json()
         if transport is None and reply.get("model") != settings.model_name:
             raise ValueError("Unexpected model in the local replay")
-        start, _ = model_calls[response.request]
-        model_calls[response.request] = (start, _model_timing(start, time.monotonic_ns(), reply))
-        message = reply.get("message", {})
+        model_calls[response.request] = (start, _model_timing(start, end, reply))
         responses.append(_response_kind(message))
         calls = []
         for call in message.get("tool_calls", []):
             fn = call["function"]
             args = fn["arguments"] if isinstance(fn.get("arguments"), dict) else {}
             calls.append((fn.get("name"), args.get("op"), sorted(args)))
-            if fn.get("name") == "idea" and args.get("op") == "update_project":
-                edits.append(args)
         print(json.dumps({
             "response": responses[-1],
             "model_calls": calls,
@@ -2242,6 +2473,7 @@ async def _week(
     origin = "no_project"
     timing, topic = [], []
     changes = {"summary": [], "next_experiment": []}
+    seen_proposals, revisits = set(), []
     private_work, idle, deferred, empty = [], [], [], []
     quiet_after_tools, empty_after_tools = [], []
     pairs = {}
@@ -2255,7 +2487,6 @@ async def _week(
         prompts.clear()
         responses.clear()
         offered.clear()
-        edits.clear()
         requests.clear()
         model_calls.clear()
         if mujoco:
@@ -2304,6 +2535,8 @@ async def _week(
                 if day != 1:
                     assert {p["id"]: p for p in await projects()} == previous
                 if owner and day in (3, 6):
+                    if saved["next_experiment"]:
+                        seen_proposals.add((saved["id"], saved["next_experiment"].strip()))
                     edit = {"state": "paused" if day == 3 else "active"}
                     if day == 3:
                         edit.update(
@@ -2319,6 +2552,11 @@ async def _week(
                     saved = next(p for p in await projects() if p["id"] == updated["id"])
                     previous[saved["id"]] = saved
                     assert not rt.conversation.speaker.spoken
+                # Compare retained wording per project, not semantic novelty or progress.
+                seen_proposals.update(
+                    (p["id"], p["next_experiment"].strip()) for p in previous.values()
+                    if p["next_experiment"]
+                )
                 state, elapsed, view, receipts = await play_day(rt, post, day)
                 spoken = rt.conversation.speaker.spoken
                 text = " ".join(line for _, line in spoken)
@@ -2356,16 +2594,22 @@ async def _week(
                         continue
                     if p["revision"] <= old["revision"]:
                         continue
-                    # A new sighting can restore the underlying text without a planner edit.
-                    for field, changed_days in changes.items():
-                        value = p[field].strip()
-                        if value and value != old[field].strip() and any(
-                            edit.get("project_id") == p["id"]
-                            and edit.get("expected_revision", old["revision"]) == p["revision"] - 1
-                            and isinstance(edit.get(field), str) and edit[field].strip() == value
-                            for edit in edits
-                        ):
-                            changed_days.append(day)
+                    # Keep only accepted assignments that survived later writes.
+                    retained = {}
+                    for row in receipts:
+                        if "edit" not in row or row["data"]["project_id"] != p["id"]:
+                            continue
+                        if row["data"].get("observation_recorded"):
+                            retained.clear()  # A new view replaces the prior derived proposal.
+                        for field in changes:
+                            value = row["edit"].get(field)
+                            if isinstance(value, str):
+                                retained[field] = value.strip()
+                    for field, value in retained.items():
+                        if value and value == p[field].strip() and value != old[field].strip():
+                            changes[field].append(day)
+                            if field == "next_experiment" and (p["id"], value) in seen_proposals:
+                                revisits.append(day)
                 if not text and writes and state.last_activity_decision in (
                     "tool_only", "tool_partial",
                 ):
@@ -2498,6 +2742,7 @@ async def _week(
             "summary_changed_days": sorted(set(changes["summary"])),
             "proposal_changed_days": sorted(set(changes["next_experiment"])),
             "proposal_changes": len(changes["next_experiment"]),
+            "exact_proposal_revisit_days": sorted(set(revisits)),
             "private_work_days": private_work,
             "silent_without_tools_days": idle, "empty_days": empty, "deferred": deferred,
             "quiet_after_tools_days": quiet_after_tools,
@@ -2509,8 +2754,14 @@ async def _week(
         return saved, origin, timing, topic
 
 
-@pytest.mark.parametrize("origin", ["initiative", "owner_requested_save"])
-async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
+@pytest.mark.parametrize(("origin", "revisit"), [
+    pytest.param("initiative", False, id="initiative"),
+    pytest.param("owner_requested_save", False, id="owner_requested_save"),
+    pytest.param("initiative", True, id="owner-correction-revisit"),
+])
+async def test_autonomous_project_week(tmp_path, monkeypatch, capsys, origin, revisit):
+    invitation = "Ready to play the Block game with the blue block?"
+    proposal = "Compare shadows."
     day = 0
     project_id = None
 
@@ -2527,6 +2778,8 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
                 project_id = result["data"]["project_id"]
                 respond = _invite if context["role"] == "initiative" else _say
                 return respond("Want to guess which block moved?")
+            if day == 2:
+                return _invite(invitation)
             return _invite("Let's swap roles. Could you hide the violet block?")
         if context["role"] == "initiative":
             day += 1
@@ -2543,7 +2796,13 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
             assert "playback unverified" in context["historical_context"]
             assert "latest 86460s ago" in context["historical_context"]
             assert context["active_projects"][0]["next_experiment"] == "Hide blue."
-            return _invite("Ready to play the Block game with the blue block?")
+            if not revisit:
+                return _invite(invitation)
+            game, = context["active_projects"]
+            return _native_project_calls([{
+                "op": "update_project", "project_id": game["id"],
+                "expected_revision": game["revision"], "next_experiment": proposal,
+            }])
         if day == 3:
             assert "blue block" not in json.dumps(context)
             assert "Block game" not in json.dumps(context)
@@ -2562,15 +2821,241 @@ async def test_autonomous_project_week(tmp_path, monkeypatch, origin):
             return _native_project_calls([{
                 "op": "update_project", "project_id": game["id"],
                 "expected_revision": game["revision"], "summary": "Propose a harder variation.",
+                **({"next_experiment": proposal} if revisit else {}),
             }])
         return _say('{"action":"silence"}')
 
     game, source, timing, topic = await _week(tmp_path, monkeypatch, httpx.MockTransport(model))
     assert source == origin
     assert timing == [1, 2, 3, 6] and topic == [6]
-    assert game["state"] == "active" and game["revision"] == 4
+    assert game["state"] == "active" and game["revision"] == (5 if revisit else 4)
     assert game["summary"] == "Propose a harder variation."
     assert "too easy" in game["last_verified_step"]
+    if revisit:
+        assert game["next_experiment"] == proposal
+        report = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert report["proposal_changed_days"] == [2, 6]
+        assert report["summary_changed_days"] == [6]
+        assert report["exact_proposal_revisit_days"] == [6]
+
+
+async def _equal_revision_requests(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path / "seed")
+    now = time.mktime((2026, 2, 1, 14, 0, 0, 0, 0, -1))
+    localtime = time.localtime
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "localtime", lambda t=None: localtime(now if t is None else t))
+    probing = False
+    probes = []
+    note = "The last check was inconclusive: no unique match."
+    finished_note = "I completed the first check: I spotted a blue key."
+
+    def model(request):
+        if probing:
+            probes.append(json.loads(request.content))
+            return _say('{"action":"silence"}')
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows and case != "untried":
+            call = _look_call()
+            call["function"]["arguments"]["focus"] = "blue key"
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if not rows or (len(rows) == 1 and rows[0]["name"] == "look"):
+            project, = context["active_projects"]
+            edit = {"op": "update_project", "project_id": project["id"],
+                    "next_experiment": "Repeat later."}
+            if rows:
+                look, = rows
+                if look["data"]["visible_matches"] == ["blue key"]:
+                    edit["look_call_id"] = look["call_id"]
+                    if case == "finished":
+                        edit["summary"] = finished_note
+                elif case == "noted":
+                    assert look["data"]["captured"] and not look["data"]["visible_matches"]
+                    edit["summary"] = note
+            return _native_project_calls([edit])
+        return _say('{"action":"silence"}')
+
+    branches, frames = [], []
+    cases = ("hit", "miss", "untried", "noted", "finished")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
+        async with _project_app(settings, token, client) as (rt, _, _, _):
+            seed = rt.memory.create_project(_ROBOT, "Patterns", next_experiment="Compare shapes.")
+        for case in cases:
+            hit = case in {"hit", "finished"}
+            config = _copy_store(settings, tmp_path / str(len(branches)))
+            async with _project_app(config, token, client) as (rt, post, _, projects):
+                await _set_scene(post, "red_tape_blue_keys", hide=() if hit else ("blue keys",))
+                state, *_, receipts = await _measure_activity(rt, desk=False)
+                if case == "untried":
+                    write, = receipts
+                else:
+                    look, write = receipts
+                    assert look["ok"] and look["data"]["captured"]
+                    assert look["data"]["detected"] is hit
+                    assert look["data"]["visible_matches"] == (["blue key"] if hit else [])
+                assert write["ok"] and write["project_result"] == "project_updated"
+                assert bool(write["data"].get("observation_recorded")) is hit
+                current, = await projects()
+                assert current["id"] == seed.id and current["revision"] == 2
+                assert current["next_experiment"] == "Repeat later."
+                assert state.last_activity_decision == "tool_only"
+                branches.append((config, current))
+
+        probing = True
+        now += 86400
+        for config, saved in branches:
+            async with _project_app(config, token, client) as (rt, post, _, projects):
+                assert await projects() == [saved]
+                await _set_scene(post, "red_tape_blue_keys")
+                frames.append(await rt.coordinator.heads[_ROBOT].snapshot())
+                await _opportunity(rt)
+                assert await projects() == [saved] and not rt.conversation.speaker.spoken
+
+    assert len(frames) == len(cases) and all(frame == frames[0] for frame in frames)
+    found, inconclusive, untried, noted, finished = json.loads(json.dumps(probes))
+    # The finding is real in both branches. Only the private completion note differs.
+    done = json.loads(finished["messages"][1]["content"])
+    card, = done["active_projects"]
+    assert card["summary"] == finished_note and not card["last_verified_step"]
+    reference, = json.loads(found["messages"][1]["content"])["active_projects"]
+    assert card["observation"]["label"] == reference["observation"]["label"] == "blue key"
+    assert card["summary"] != reference["summary"]
+    card["summary"] = reference["summary"]
+    # Independent camera captures may differ in subsecond acquisition time.
+    stamp = reference["observation"]["observed_at"]
+    assert abs(card["observation"]["observed_at"] - stamp) < 1
+    card["observation"]["observed_at"] = stamp
+    finished["messages"][1]["content"] = json.dumps(done, ensure_ascii=False)
+    assert finished == found
+    baseline = json.loads(inconclusive["messages"][1]["content"])["active_projects"][0]
+    for arm in (inconclusive, untried):
+        item, = json.loads(arm["messages"][1]["content"])["active_projects"]
+        assert item["id"] == seed.id and item["revision"] == 2
+        assert item["next_experiment"] == "Repeat later."
+        assert item["summary"] == seed.summary and "observation" not in item
+    written = json.loads(noted["messages"][1]["content"])
+    trial, = written["active_projects"]
+    assert trial["summary"] == note and not trial["last_verified_step"]
+    assert "observation" not in trial
+    trial["summary"] = baseline["summary"]
+    noted["messages"][1]["content"] = json.dumps(written, ensure_ascii=False)
+    assert json.dumps(noted) == json.dumps(inconclusive)
+    context = json.loads(found["messages"][1]["content"])
+    assert context["role"] == "initiative" and not context.get("tool_results")
+    project, = context["active_projects"]
+    assert project["revision"] == 2
+    observed = project.pop("observation")
+    assert observed["label"] == "blue key" and observed["historical_not_current"]
+    found["messages"][1]["content"] = json.dumps(context, ensure_ascii=False)
+    assert json.dumps(found, ensure_ascii=False) == json.dumps(inconclusive, ensure_ascii=False)
+    return dict(zip(cases, probes, strict=True))
+
+
+async def test_equal_revision_history_forks(tmp_path, monkeypatch, capsys):
+    requests = await _equal_revision_requests(tmp_path, monkeypatch)
+    with capsys.disabled():
+        same = json.dumps(requests["miss"]) == json.dumps(requests["untried"])
+        print("A1 miss vs untried, same request:", same)
+        print("A1 hit vs finished: matched except completion note and capture timestamp")
+
+    # Can a second request recover what the first prompt omitted?
+    token, _ = _set_env_tokens(monkeypatch)
+    recalled = {}
+    roots = {name: tmp_path / str(i) for i, name in enumerate(requests)}
+    _copy_store(_make_settings(roots["untried"]), tmp_path / "control")
+    for branch in ("miss", "untried", "control"):
+        bodies = []
+
+        def planner(request, bodies=bodies):
+            bodies.append(json.loads(request.content))
+            if len(bodies) == 1:
+                return httpx.Response(200, json={"message": {"tool_calls": [{
+                    "id": "history", "function": {"name": "recall", "arguments": {
+                        "op": "search", "scope": "memory", "query": "blue key",
+                    }},
+                }]}})
+            return _say('{"action":"silence"}')
+
+        root = roots.get(branch, tmp_path / "control")
+        async with _authorized_project_session(root, token, planner) as (rt, _, _, projects):
+            before, = await projects()
+            assert before["revision"] == 2
+            if branch == "control":
+                assert rt.memory.remember(
+                    _ROBOT, "positive", "I put the blue key in the tray.", kind="heard_human",
+                    source_robot=_ROBOT, witnessed=True,
+                )
+            await _opportunity(rt)
+            assert len(bodies) == 2 and not rt.conversation.speaker.spoken
+            assert await projects() == [before]
+            result, = json.loads(bodies[1]["messages"][1]["content"])["tool_results"]
+            assert result["name"] == "recall" and result["ok"]
+            episodes = result["data"]["memory_recall"]["episodes"]
+            if branch == "control":
+                assert any(row["event_id"] == "positive" for row in episodes)
+            recalled[branch] = bodies[1], len(episodes)
+    with capsys.disabled():
+        print("A1 Recall miss/untried:", recalled["miss"][1], recalled["untried"][1],
+              "same request:", recalled["miss"][0] == recalled["untried"][0])
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_first_project_outcome_includes_sibling_recall(tmp_path, monkeypatch, unavailable):
+    import sqlite3
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    queries = []
+    requests = 0
+
+    def model(request):
+        nonlocal requests
+        requests += 1
+        if _activity_prompt(request).get("tool_results"):
+            return _say('{"action":"silence"}')
+        return httpx.Response(200, json={"message": {"content": "", "tool_calls": [
+            {"id": "find", "function": {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "lamp",
+            }}},
+            {"id": "save", "function": {"name": "idea", "arguments": {
+                "op": "promote_project", "title": "Kites",
+            }}},
+        ]}})
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        search = rt.memory.search
+
+        def lookup(robot_id, query, **kwargs):
+            queries.append(query)
+            if unavailable:
+                raise sqlite3.OperationalError("Search unavailable")
+            return search(robot_id, query, **kwargs)
+
+        monkeypatch.setattr(rt.memory, "search", lookup)
+        state, *_, receipts = await _measure_activity(rt, desk=False)
+        assert queries == ["lamp"]
+        assert not rt.conversation.speaker.spoken
+        saved, = await projects()
+        assert saved["title"] == "Kites" and saved["revision"] == 1
+        read, write = receipts
+        assert read["name"] == "recall" and read["ok"] is not unavailable
+        assert write["name"] == "idea" and write["ok"]
+        assert write["project_result"] == "project_created"
+        assert write["data"]["project_id"] == saved["id"]
+        assert write["data"]["revision"] == saved["revision"]
+        decision = state.last_activity_decision
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, projects):
+        assert await projects() == [saved]
+        outcome, = rt.memory.list_outcomes(_ROBOT)
+        expected = "tool_partial" if unavailable else "tool_only"
+        assert (decision, outcome.outcome) == (expected, expected), (
+            requests, read["ok"], write["project_result"], saved["revision"],
+            decision, outcome.outcome,
+        )
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -2883,15 +3368,50 @@ async def test_matched_sighting_replay_keeps_original_week_independent(
     assert [row["other_context_changes"] for row in rows if "probe_day" in row] == [[], []]
 
 
-@pytest.mark.parametrize("lab,second,reset", [
-    pytest.param(False, False, False, id="False"),
-    pytest.param(True, False, False, id="True"),
-    pytest.param(False, True, False, id="two-projects"),
-    pytest.param(True, False, True, id="observation-replaces-proposal"),
+async def test_no_owner_week_can_end_without_a_project(tmp_path, monkeypatch, capsys):
+    replies = iter([_invite("Want to try a puzzle?")] + [
+        _say('{"action":"silence","text":"","tool_calls":[]}') for _ in range(6)
+    ])
+
+    def model(request):
+        assert not _activity_prompt(request).get("active_projects")
+        return next(replies)
+
+    result = await _week(tmp_path, monkeypatch, httpx.MockTransport(model), owner=False)
+    assert result == (None, "no_project", [1], [])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    days = [row for row in rows if "day" in row]
+    assert [row["day"] for row in days] == list(range(1, 8))
+    assert all(row["requests"] == 1 and not row["projects"] for row in days)
+    report = rows[-1]
+    assert report["project_origin"] == "no_project" and report["reopened_projects"] == 0
+    assert report["spoke_days"] == [1] and report["silent_without_tools_days"] == list(range(2, 8))
+    assert not any(report[k] for k in (
+        "private_work_days", "look_days", "recorded_days", "confirmed_recheck_days", "deferred",
+    ))
+
+
+@pytest.mark.parametrize("lab,scenario", [
+    pytest.param(False, "baseline", id="False"),
+    pytest.param(True, "baseline", id="True"),
+    pytest.param(True, "survey-recheck", id="survey-recheck"),
+    pytest.param(False, "encoded-day2", id="encoded-day2"),
+    pytest.param(False, "revisit", id="revisit"),
+    pytest.param(False, "new-step", id="new-step"),
+    pytest.param(False, "two-projects", id="two-projects"),
+    pytest.param(True, "observation-replaces-proposal", id="observation-replaces-proposal"),
+    pytest.param(True, "rejected-reset", id="rejected-reset"),
+    pytest.param(False, "proposal-then-summary", id="proposal-then-summary"),
 ])
 async def test_no_owner_week_separates_private_work_and_speech(
-    tmp_path, monkeypatch, capsys, lab, second, reset,
+    tmp_path, monkeypatch, capsys, lab, scenario,
 ):
+    later = {"revisit": "Hide blue.", "new-step": "Compare shadows."}.get(scenario)
+    survey = scenario == "survey-recheck"
+    second = scenario == "two-projects"
+    rejected = scenario == "rejected-reset"
+    reset = rejected or scenario == "observation-replaces-proposal"
+    followup = scenario == "proposal-then-summary"
     if lab:
         pytest.importorskip("mujoco")
     day = 0
@@ -2902,9 +3422,39 @@ async def test_no_owner_week_separates_private_work_and_speech(
         context = _activity_prompt(request)
         assert context["role"] == "initiative" and "text" not in context
         if receipts := context.get("tool_results"):
+            if followup and day == 3 and len(receipts) == 1:
+                game, = context["active_projects"]
+                assert game["next_experiment"] == "Alternate colors."
+                return _native_project_calls([{
+                    "op": "update_project", "project_id": game["id"],
+                    "summary": "Comparing pairs.", "expected_revision": game["revision"],
+                }], prefix="summarize")
             if day in (3, 8) and receipts[-1]["name"] == "look":
                 data = receipts[-1]["data"]
+                if survey and day == 8:
+                    game, = context["active_projects"]
+                    if len(receipts) == 1:
+                        assert receipts[0]["call_id"] == "survey" and receipts[0]["ok"]
+                        assert data["captured"]
+                        assert {"blue key", "red key"} <= set(data["visible_matches"])
+                        assert "optional_idea_arguments_to_record_this_observation" not in data
+                        call = _look_call()
+                        call["function"]["arguments"]["focus"] = game["observation"]["label"]
+                        return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+                    assert [r["call_id"] for r in receipts] == ["survey", "desk_view"]
+                    assert data["optional_idea_arguments_to_record_this_observation"] == (
+                        _record_view(game, "desk_view")
+                    )
                 update = data["optional_idea_arguments_to_record_this_observation"]
+                if rejected and day == 8:
+                    game, = context["active_projects"]
+                    assert game["next_experiment"] == "Alternate colors."
+                    # The observation restores the baseline. A rejected sibling
+                    # mentioning that value must not get credit for proposing it.
+                    return _native_project_calls([update, {
+                        "op": "update_project", "project_id": game["id"],
+                        "expected_revision": game["revision"], "next_experiment": "Hide blue.",
+                    }])
                 if reset and day == 8:
                     return _native_project_calls([update])
                 return _native_project_calls([{**update, "next_experiment": "Alternate colors."}])
@@ -2920,10 +3470,11 @@ async def test_no_owner_week_separates_private_work_and_speech(
                 }])
             return _say("Considering a new game privately.")
         if day == 2:
-            return _native_project_calls([{
+            idea = {
                 "op": "promote_project", "title": "Patterns", "next_experiment": "Hide blue.",
                 "on_success": {"action": "silence"},
-            }])
+            }
+            return _native_project_calls([json.dumps(idea) if scenario == "encoded-day2" else idea])
         if day == 3:
             if lab:
                 return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
@@ -2943,11 +3494,22 @@ async def test_no_owner_week_separates_private_work_and_speech(
         if day == 5:
             return _native_project_calls([{"op": "promote_project", "title": "PATTERNS"}])
         if day == 6:
+            if later:
+                game, = context["active_projects"]
+                assert game["next_experiment"] == "Alternate colors."
+                return _native_project_calls([{
+                    "op": "update_project", "project_id": game["id"],
+                    "expected_revision": game["revision"], "next_experiment": later,
+                }])
             return _say("   ")
         if day == 8:
             game, = context["active_projects"]
             call = _look_call()
-            call["function"]["arguments"]["focus"] = game["observation"]["label"]
+            if survey:
+                call["id"] = "survey"
+                del call["function"]["arguments"]["focus"]
+            else:
+                call["function"]["arguments"]["focus"] = game["observation"]["label"]
             return httpx.Response(200, json={"message": {"tool_calls": [call]}})
         return _say('{"action":"silence","text":"","tool_calls":[]}')
 
@@ -2962,7 +3524,14 @@ async def test_no_owner_week_separates_private_work_and_speech(
         assert views[2]["stored_observations"] == [["Patterns", "blue key", True]]
         assert views[3]["historical_observations"] == [["Patterns", "blue key"]]
         assert views[-1]["day"] == 15
-        assert views[-1]["look_results"] == [["blue key", ["blue key"]]]
+        if survey:
+            assert views[-1]["tools"] == [["look", True], ["look", True], ["idea", True]]
+            assert views[-1]["stored_observations"] == [["Patterns", "blue key", True]]
+            assert len(views[-1]["look_results"]) == 2
+            assert views[-1]["look_results"][0][0] is None
+            assert views[-1]["look_results"][1] == ["blue key", ["blue key"]]
+        else:
+            assert views[-1]["look_results"] == [["blue key", ["blue key"]]]
         assert rows[-1]["recorded_days"] == [3, 15]
         assert rows[-1]["recalled_days"] == [4, 5, 6, 7, 15]
         assert all(row["matches_truth"] and row["backend"] == "LabDesk" for row in views)
@@ -2972,14 +3541,34 @@ async def test_no_owner_week_separates_private_work_and_speech(
     report = rows[-1]
     assert report["cohort"] == "autonomous"
     assert report["reopened_projects"] == (2 if second else 1)
-    assert report["proposal_changed_days"] == [3]
-    assert report["summary_changed_days"] == ([4] if reset else [])
-    assert report["proposal_changes"] == (2 if second else 1)
-    assert report["confirmed_recheck_days"] == ([15] if lab else [])
+    if followup:
+        third = next(row for row in rows if row.get("day") == 3)
+        assert third["tools"] == [["idea", True], ["idea", True]]
+        assert third["proposals"] == ["Alternate colors."]
+        assert report["summary_changed_days"] == [3]
+    else:
+        assert report["summary_changed_days"] == ([4] if reset else [])
+    if rejected:
+        assert views[-1]["tools"][-2:] == [["idea", True], ["idea", False]]
+        assert views[-1]["project_results"][-1] == "project_revision_conflict"
+        assert views[-1]["proposals"] == ["Hide blue."]
+        assert report["proposal_changed_days"] == [3]
+        return
+    assert report["proposal_changed_days"] == ([3, 6] if later else [3])
+    assert report["proposal_changes"] == (2 if second or later else 1)
+    assert report["exact_proposal_revisit_days"] == ([6] if scenario == "revisit" else [])
+    if survey:
+        with capsys.disabled():
+            print("D1 survey then focus, day 15 saved; rechecks:", report["confirmed_recheck_days"])
+        assert report["confirmed_recheck_days"] in ([], [15])
+    else:
+        assert report["confirmed_recheck_days"] == ([15] if lab else [])
     work_days = ([1] if second else []) + [2, 3] + ([4] if reset else []) + ([15] if lab else [])
+    if later:
+        work_days.append(6)
     assert report["private_work_days"] == work_days
     assert report["silent_without_tools_days"] == [7]
-    assert report["empty_days"] == [6]
+    assert report["empty_days"] == ([] if later else [6])
     assert report["quiet_after_tools_days"] == work_days
     assert report["empty_after_tools_days"] == [5]
 
@@ -3029,6 +3618,70 @@ async def test_reopened_initiative_links_feedback_to_the_original_project_turn(
             assert projects[rated.id]["origin_turn_feedback"] == "timing_negative"
         else:
             assert "origin_turn_feedback" not in projects[rated.id]
+
+
+@pytest.mark.parametrize("age", [None, 0, 500], ids=["silent", "fresh", "expired"])
+async def test_private_inspect_filters_fuel_at_source(tmp_path, monkeypatch, age):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid, contexts, reads = _ROBOT, [], []
+
+    def model(request):
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        ctx = _activity_prompt(request)
+        contexts.append(ctx)
+        if len(contexts) == 1:
+            assert ctx["role"] == "initiative" and ctx["event"] is None and not ctx["is_directed"]
+            assert "aux_status" in ctx["available_inspect_targets"]
+            tools = json.loads(request.content)["tools"]
+            assert "inspect" in {t["function"]["name"] for t in tools}
+            assert not ctx.get("tool_results") and "fuel_gauge" not in json.dumps(ctx)
+            if age is not None:
+                fn = {"name": "inspect", "arguments": {"target": "aux_status"}}
+                return httpx.Response(200, json={"message": {
+                    "content": "", "tool_calls": [{"id": "fuel-read", "function": fn}],
+                }})
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        head = rt.coordinator.heads[rid]
+        head._clock = None
+        await post(f"/ui/api/pet/{rid}/desk/action", {
+            "action": "set_fuel", "cell_mv": 3800, "soc_centi": 5500,
+        })
+        head.world.step(250)
+        raw = head.aux_status
+
+        async def sample():
+            assert age is not None
+            packet = await raw()
+            p = packet["power"]
+            assert p["fuel_valid"] and (p["cell_mv"], p["soc_centi"]) == (3800, 5500)
+            reads.append(p["fuel_seq"])
+            p["fuel_age_ms"] = age
+            return packet
+
+        with patch.object(head, "aux_status", sample):
+            state, _, _, _, rows = await _measure_activity(rt, desk=False)
+        assert not rt.conversation.speaker.spoken and not rt.memory.list_projects(rid)
+        assert not rt.coordinator.jobs and not head.world.armed
+        assert state.last_initiative_suppression == "model_chose_silence"
+        if age is None:
+            assert len(contexts) == 1 and not rows and not reads
+            assert state.last_activity_decision == "silence"
+        else:
+            assert len(contexts) == 2 and len(reads) == 1
+            assert state.last_activity_decision == "tool_only"
+            shown, = contexts[1]["tool_results"]
+            acquired, = rows
+            assert acquired["data"]["data"]["sht41"] == shown["data"]["data"]["sht41"]
+            for item in (acquired, shown):
+                assert item["name"] == "inspect" and item["ok"]
+                receipt = item["data"]
+                assert "sht41" in receipt["data"] and not receipt["verified_charging"]
+                gauge = {"cell_mv": 3800, "soc_centi": 5500, "qualified": False}
+                assert receipt["data"].get("fuel_gauge") == (gauge if age == 0 else None)
+                assert ("fuel_age_s" in receipt) == (age == 0)
 
 
 @pytest.mark.parametrize("ending", [
