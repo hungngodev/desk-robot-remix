@@ -1372,7 +1372,6 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
 ):
     """Head-wide progress is not an utterance-correlated reminder receipt."""
     from desk_robot.conversation import KokoroHeadSpeaker
-    from desk_robot.pet_brain import schedule_due_timer
 
     monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
     settings = _make_settings(tmp_path)
@@ -1471,19 +1470,29 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
                 robot.id, "timer", "tea", "Check the tea.", due_at=time.time() - 1,
             )
 
-            async def wake():
-                due = memory.due_timer(robot.id)
-                assert due is not None and due.id == timer.id
-                existing = set(pet._owned_task_meta)
-                schedule_due_timer(pet, due)
-                task, = pet._owned_task_meta.keys() - existing
-                await asyncio.wait_for(task, 3)
+            # With one enabled pet the offer returns immediately after scheduling.
+            assert [rid for rid, state in pet.states.items() if state.enabled] == [robot.id]
 
+            async def wake():
+                existing = set(pet._owned_task_meta)
+                await pet._offer_due_timers()
+                tasks = [
+                    task for task in pet._owned_task_meta.keys() - existing
+                    if pet._owned_task_meta[task] == (robot.id, "standing_floor")
+                ]
+                if not tasks:
+                    return False
+                task, = tasks
+                await asyncio.wait_for(task, 3)
+                return True
+
+            due = memory.due_timer(robot.id)
+            assert due is not None and due.id == timer.id
             before = list(speech_submissions)
             if deny_grant:
                 transport.clear()
                 block_timer = True
-                await wake()
+                assert await wake()
                 assert transport == ["session"] and speech_submissions == before
                 held = memory.get_standing_intent(timer.id)
                 block_timer = False
@@ -1496,13 +1505,23 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
                     warm is not None and warm.id == timer.id,
                     cold is not None and cold.id == timer.id,
                 )
-                assert recovery == ("armed", True, True, True), recovery
             seq_queue.extend([12, 13])
-            await wake()
-            assert speech_submissions == [*before, timer.message]
+            transport.clear()
+            scheduled = await wake()
+            submitted = speech_submissions == [*before, timer.message]
+            if deny_grant:
+                assert (recovery, scheduled, submitted) == (
+                    ("armed", True, True, True), True, True,
+                ), (recovery, scheduled, submitted, transport)
+            assert scheduled and submitted
+            assert not seq_queue
             assert memory.get_standing_intent(timer.id).state == "ambiguous"
             assert memory.due_timer(robot.id) is None
             assert memory.get_standing_intent(original.id) == spent
+
+            transport.clear()
+            assert not await wake()
+            assert not transport and speech_submissions == [*before, timer.message]
 
             # Case B: uint32 wraparound still counts as generic head progress.
             seq_queue.extend([0xFFFFFFFF, 0])
