@@ -3958,7 +3958,7 @@ async def test_status_transport_delay_adds_to_ranging_freshness_at_both_gates(
 
 @pytest.mark.parametrize("never_settles", [False, True])
 async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
-    settings, tmp_path, never_settles,
+    settings, tmp_path, never_settles, capsys,
 ):
     import json
 
@@ -3985,6 +3985,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     commanded_grip = 90
     commanded_lift = calibration.get("lift_up", 110)
     open_polls = 0
+    trace = []
     orig_cmd = head.command
     orig_status = head.status
 
@@ -4002,6 +4003,8 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
             if open_polls < 3:
                 grip_now = min(120, open_angle + 4)
                 settled = False
+            if open_polls <= 3:
+                trace.append(("sample", grip_now, commanded_grip, settled))
         body["armed"] = head.armed
         body["servo"] = {
             "attached": True, "position_source": "commanded",
@@ -4013,10 +4016,15 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 
     async def command(value):
         nonlocal commanded_grip, commanded_lift
+        servo = value.startswith(("grip ", "lift "))
+        if servo:
+            trace.append(("attempt", value, open_polls))
         if value == f"lift {down_angle}":
             assert not never_settles
             assert open_polls >= 3, "lift down sent before settled open jaw status"
         receipt = await orig_cmd(value)
+        if servo:
+            trace.append(("returned", value, open_polls))
         if value.startswith("grip "):
             commanded_grip = int(value.split()[1])
         elif value.startswith("lift "):
@@ -4052,12 +4060,16 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
         await asyncio.wait_for(c.tasks[job.id], timeout=6)
+        with capsys.disabled():
+            print("Synthetic jaw:", never_settles, trace, open_polls, job._terminal_stop)
         assert job.state == "failed"
         if never_settles:
             assert "commanded target not confirmed" in job.error
+            assert open_polls >= 1 and ("returned", f"grip {open_angle}", 0) in trace
+            assert not any(row[:2] == ("attempt", f"lift {down_angle}") for row in trace)
             assert f"lift {down_angle}" not in head.commands
         else:
-            assert open_polls >= 3
+            assert open_polls >= 3, (job.error, job._terminal_stop, trace, head.commands)
             assert head.commands.index(f"grip {open_angle}") < head.commands.index(
                 f"lift {down_angle}"
             )
