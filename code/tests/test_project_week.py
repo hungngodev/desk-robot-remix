@@ -187,6 +187,39 @@ async def test_busy_model_defers_without_expiring_a_fresh_activity(tmp_path, mon
         assert state.activity_silences == 1 and len(calls) == 1
 
 
+@pytest.mark.parametrize("source", ["directed", "scheduled", "quiet"])
+async def test_yes_after_a_confirmed_invitation_keeps_its_subject(tmp_path, monkeypatch, source):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    invitation = "Want to play an origami guessing game?"
+    packets = []
+
+    def model(request):
+        messages = json.loads(request.content)["messages"]
+        packets.append(messages)
+        if len(packets) == 1:
+            if source == "scheduled":
+                return _invite(invitation)
+            if source == "directed":
+                return _say(json.dumps({"action": "speak", "text": invitation}))
+        return _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, ask, _):
+        if source == "directed":
+            await ask("suggest", "What should we play?")
+        else:
+            await _opportunity(rt)
+        speaker = rt.conversation.speaker
+        invited = source != "quiet"
+        assert speaker.spoken == ([(_ROBOT, invitation)] if invited else [])
+        if invited:
+            assert speaker.last_playback_confirmed_for(_ROBOT)
+        await ask("accept", "Yes, please.")
+        _, followup = packets
+        assert json.loads(followup[-1]["content"])["text"] == "Yes, please."
+        assert ("origami" in json.dumps(followup).lower()) is invited
+
+
 @pytest.mark.parametrize("choice", ["invite", "silent", "refocus"])
 async def test_focus_allows_a_fresh_choice_and_retires_a_stale_one(tmp_path, monkeypatch, choice):
     token, _ = _set_env_tokens(monkeypatch)

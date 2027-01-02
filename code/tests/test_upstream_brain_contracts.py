@@ -1366,7 +1366,15 @@ async def test_speech_adapters_fail_closed_hardening(tmp_path):
 # --- 10. Q8 KokoroHeadSpeaker playback_completed_seq + uint32 wrap ---
 
 
-async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("deny_grant", "submission_error"), [
+    pytest.param(False, None, id="False"),
+    pytest.param(True, None, id="True"),
+    pytest.param(False, "lost-response", id="lost-response"),
+    pytest.param(False, "submitted-409", id="submitted-409"),
+])
+async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
+    tmp_path, monkeypatch, deny_grant, submission_error,
+):
     """Head-wide progress is not an utterance-correlated reminder receipt."""
     from desk_robot.conversation import KokoroHeadSpeaker
 
@@ -1376,16 +1384,25 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
     seq_queue: list[int] = []
     speech_submissions: list[str] = []
 
+    transport = []
+    block_timer = False
+    lost_attempts = []
+    timer_message = "Check the tea."
+
     class SeqHead:
         async def status(self):
             return {"robot_id": "robot-01", "playback_completed_seq": seq_queue.pop(0)}
 
     def bridge_handler(request: httpx.Request) -> httpx.Response:
+        transport.append(request.url.path.rsplit("/", 1)[-1])
         if request.url.path.endswith("/v1/audio/speech"):
             return httpx.Response(200, content=b"RIFF\x24\x00\x00\x00WAVEfmt ")
         body = json.loads(request.content.decode("utf-8"))
         if request.url.path.endswith("/session"):
             enabled = body["enabled"]
+            if enabled and block_timer:
+                assert body["passive"]
+                return httpx.Response(409, text="Passive fleet speech cooldown is active")
             return httpx.Response(200, json={
                 "device_ids": sorted(body["device_ids"]),
                 "enabled": enabled,
@@ -1393,8 +1410,19 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
                 "lease_id": body["lease_id"],
                 "passive": body.get("passive", False),
             })
+        if request.url.path.endswith("/interrupt") and submission_error:
+            return httpx.Response(200, json={
+                "device_id": body["device_id"], "interrupted": True, "head_flush_requested": True,
+            })
         assert request.url.path.endswith("/speak")
         speech_submissions.append(body["text"])
+        if submission_error and body["text"] == timer_message:
+            lost_attempts.append(speaker.last_playback_receipt_for(robot.id).utterance_id)
+            if submission_error == "submitted-409":
+                return httpx.Response(
+                    409, text="Speech interrupted or expired during playback tail",
+                )
+            raise httpx.ReadError("Lost timer response", request=request)
         return httpx.Response(200, json={
             "device_id": body["device_id"],
             "transmitted": True,
@@ -1436,6 +1464,106 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(tmp_path, 
                 pet, "robot-01", "spotted blue keys",
             ) == []
             assert speech_submissions == ["Grab your blue keys."]
+
+            # A successful check-in is not an acknowledgement of the original.
+            original = memory.get_standing_intent(intent_ok.id)
+            seq_queue.extend([11, 12])
+            assert await pet.check_ambiguous_standing_intents(robot.id) == [original.id]
+            receipt = speaker.last_playback_receipt_for(robot.id)
+            assert not seq_queue and receipt.before_seq == 11
+            assert speaker.last_playback_confirmed_for(robot.id) is True
+            assert receipt.status == "transmitted" and not receipt.user_acknowledged
+            assert not speaker.last_playback_confirmed_for(
+                robot.id, utterance_id=receipt.utterance_id,
+            )
+            spent = memory.get_standing_intent(original.id)
+            assert spent.state == "ambiguous" and spent.attempt_id == original.attempt_id
+            assert spent.delivery_count == 0 and spent.checkin_count == 1
+            assert await pet.check_ambiguous_standing_intents(robot.id) == []
+            assert memory.get_standing_intent(original.id) == spent
+            assert len(speech_submissions) == 2 and "blue keys" not in speech_submissions[1].lower()
+
+            # A separate timer must survive refusal before any /speak attempt.
+            timer = memory.create_standing_intent(
+                robot.id, "timer", "tea", timer_message, due_at=time.time() - 1,
+            )
+
+            # With one enabled pet the offer returns immediately after scheduling.
+            assert [rid for rid, state in pet.states.items() if state.enabled] == [robot.id]
+
+            async def wake():
+                existing = set(pet._owned_task_meta)
+                await pet._offer_due_timers()
+                tasks = [
+                    task for task in pet._owned_task_meta.keys() - existing
+                    if pet._owned_task_meta[task] == (robot.id, "standing_floor")
+                ]
+                if not tasks:
+                    return False
+                task, = tasks
+                await asyncio.wait_for(task, 3)
+                return True
+
+            due = memory.due_timer(robot.id)
+            assert due is not None and due.id == timer.id
+            before = list(speech_submissions)
+            if deny_grant:
+                transport.clear()
+                block_timer = True
+                assert await wake()
+                assert transport == ["session"] and speech_submissions == before
+                held = memory.get_standing_intent(timer.id)
+                block_timer = False
+                # Sample both due queues before a failed state check can hide recovery.
+                warm = memory.due_timer(robot.id)
+                reopened = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+                cold = reopened.due_timer(robot.id)
+                recovery = (
+                    held.state, held.attempt_id is None,
+                    warm is not None and warm.id == timer.id,
+                    cold is not None and cold.id == timer.id,
+                )
+            seq_queue.extend([12] if submission_error else [12, 13])
+            transport.clear()
+            scheduled = await wake()
+            submitted = speech_submissions == [*before, timer.message]
+            if deny_grant:
+                assert (recovery, scheduled, submitted) == (
+                    ("armed", True, True, True), True, True,
+                ), (recovery, scheduled, submitted, transport)
+            assert scheduled and submitted
+            assert not seq_queue
+            settled = memory.get_standing_intent(timer.id)
+            assert settled.state == "ambiguous"
+            if submission_error:
+                assert "interrupt" in transport and not conv.speaker_stop_unconfirmed
+                assert not speaker.lease_retirement_uncertain
+                aborted = speaker.last_playback_receipt_for(robot.id)
+                assert aborted.status == "aborted" and aborted.utterance_id == settled.attempt_id
+                assert settled.delivery_count == 0 and settled.attempt_id
+                assert lost_attempts == [settled.attempt_id]
+                cold_store = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+                assert cold_store.get_standing_intent(timer.id) == settled
+                assert cold_store.due_timer(robot.id) is None
+            assert memory.due_timer(robot.id) is None
+            assert memory.get_standing_intent(original.id) == spent
+
+            transport.clear()
+            assert not await wake()
+            assert not transport and speech_submissions == [*before, timer.message]
+            assert memory.get_standing_intent(timer.id) == settled
+
+            if submission_error:
+                fresh = memory.create_standing_intent(
+                    robot.id, "timer", "oven", "Check the oven.", due_at=time.time() - 1,
+                )
+                seq_queue.extend([13, 14])
+                assert await wake()
+                assert speech_submissions == [*before, timer.message, fresh.message]
+                receipt = speaker.last_playback_receipt_for(robot.id)
+                assert not seq_queue and receipt.status == "transmitted"
+                assert receipt.utterance_id == memory.get_standing_intent(fresh.id).attempt_id
+                assert memory.get_standing_intent(timer.id) == settled
 
             # Case B: uint32 wraparound still counts as generic head progress.
             seq_queue.extend([0xFFFFFFFF, 0])
