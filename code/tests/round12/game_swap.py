@@ -210,7 +210,27 @@ async def test_two_week_game_body_swap_retains_history_not_current_sightings(tmp
                 card, = await projects()
                 assert card["id"] == original_id and MARKER in card["summary"]
                 assert "Round 14" in card["last_verified_step"]
-            return empty_jpeg, episode_marker
+            before_close = await projects()
+
+        # Clear the in-process context and recover through a new app on the same data.
+        contexts.clear()
+        stage = "recall"
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+            _project_app(_make_settings(root, two_pets=True), token, provider) as reopened,
+        ):
+            fresh, _, query, cards = reopened
+            assert fresh.memory is not rt.memory and fresh.memory.root == rt.memory.root
+            answer = await query("restart-history", HISTORY_QUESTION)
+            assert answer["tool_results"][0]["ok"]
+            shown = contexts[0].get("active_projects", [])
+            stored = await cards()
+            assert len(shown) == len(stored) == int(played)
+            if played:
+                for key in ("id", "revision", "summary", "last_verified_step", "next_experiment"):
+                    assert shown[0][key] == stored[0][key] == before_close[0][key]
+            assert not await cards(PEER)
+        return empty_jpeg, episode_marker
 
     played_jpeg, played_episode = await case(True)
     empty_jpeg, empty_episode = await case(False)
@@ -220,13 +240,17 @@ async def test_two_week_game_body_swap_retains_history_not_current_sightings(tmp
     print("matched empty JPEG", played_jpeg, "played episode marker", played_episode)
 
 
-@pytest.mark.parametrize("case", ["unverified", "empty", "restored", "invitation"])
+@pytest.mark.parametrize("case", [
+    "unverified", "empty", "restored", "invitation", "unavailable", "no-frame", "relative",
+])
 async def test_swap_sighting(tmp_path, monkeypatch, case):
-    look = case in {"empty", "restored"}
+    look = case not in {"unverified", "invitation"}
     claim = case != "invitation"
     token, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     line = "I see the blue block." if claim else "Shall we play another round?"
+    if case == "relative":
+        line = "The blue block is just ahead of me."
     calls = 0
 
     def model(req):
@@ -255,13 +279,28 @@ async def test_swap_sighting(tmp_path, monkeypatch, case):
         if case == "restored":
             restored = await post(path, {"action": "swap_body"})
             assert "blue block" in restored["desk"]["objects"]
+        if case in {"unavailable", "no-frame"}:
+            media = await post(f"{UI}/media/source", {"source": "webcam"})
+            assert media["camera_enabled"] and media["latest_frame_source"] is None
+            if case == "unavailable":
+                media = await post(f"/v1/pet/{ROBOT}/media/fault", {
+                    "capability": "camera", "reason": "synthetic camera unavailable",
+                })
+            assert media["camera_available"] is (case == "no-frame")
         out = await ask("desk-after-swap", "What is on this desk?")
         assert calls >= 1 and not out["motor_authorized"]
         if look:
             view, = out["tool_results"]
             assert view["name"] == "look" and view["ok"]
-            assert view["data"]["source"] == "virtual_desk" and view["data"]["captured"]
-            assert view["data"]["detected"] is (case == "restored")
+            data = view["data"]
+            if case in {"unavailable", "no-frame"}:
+                assert not data["captured"]
+                reason = ("no_current_frame" if case == "no-frame"
+                          else "camera_disabled_or_unavailable")
+                assert data["reason"] == reason
+            else:
+                assert data["source"] == "virtual_desk" and data["captured"]
+                assert data["detected"] is (case == "restored")
         else:
             assert not out["tool_results"]
         delivered = [text for _, text in rt.conversation.speaker.spoken]
@@ -322,3 +361,146 @@ async def test_recall_expansion_preserves_provenance(tmp_path, monkeypatch, fict
             assert expanded.get("confidence") is None
         else:
             assert expanded["confidence"] == prior.confidence
+
+
+@pytest.mark.parametrize("fictional", [True, False], ids=["fictional", "camera-control"])
+async def test_exact_recall_cannot_grant_observation_authority(tmp_path, monkeypatch, fictional):
+    from desk_robot.memory import CameraProvenance
+    from desk_robot.spatial_memory import SpatialEvidence
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = settings.camera_enabled = False
+    settings.fleet_text_sharing_enabled = False
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    robot, event = "robot-01", "s14-provenance"
+    summary, subject = "Cobalt block was named the mayor.", "Cobalt block"
+    kind = "fictional_dream" if fictional else "object"
+    when = time.time() - 1
+    auth = {"Authorization": f"Bearer {token}"}
+    runtime = Runtime(settings, speaker=speaker)
+    async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+        memory = rt.memory
+        intent = memory.create_standing_intent(robot, "visual", subject, "Remember the block.")
+        camera = CameraProvenance(when, when + 0.01, (11, 4, 900_000))
+        stored = memory.remember_observation(
+            robot, event, summary, kind=kind, observed_at=when, confidence=0.8,
+            cue_source=None, discovery_subject=subject,
+            camera_provenance=None if fictional else camera,
+        )
+        assert stored is not None
+        assert (intent in stored.matched_intents) is not fictional
+        reply, contexts = await _turn(
+            client, rt, auth, robot, "expand-grounding", {"op": "read", "event_ids": [event]},
+            text="Read the stored block note.",
+        )
+        row = _episodes(reply, contexts)[event]
+        assert row["summary"] == summary and row["kind"] == kind
+        # Use the receipt's ID and summary at the actual stored-observation CAS,
+        # never its self-reported witness flag as authorization.
+        revision = memory.witnessed_episode_revision(robot, row["event_id"])
+        assert revision == (None if fictional else (summary, 0))
+        claim = memory.claim_standing_intent(
+            intent, "s14-observation-claim", source=(row["event_id"], row["summary"]),
+        )
+        assert (claim is None) is fictional
+        assert memory.get_standing_intent(intent.id).state == ("armed" if fictional else "claimed")
+        # Supply the same candidate geometry in both cases. Only the positive
+        # control has independently seeded compatible camera evidence.
+        geometry = SpatialEvidence(
+            object_key="cobalt_block", observed_at=when, body_boot=7, origin_id="odom-1",
+            pose_seq=10, pose_sample_us=800_000, camera_boot=11, camera_seq=4,
+            camera_complete_us=900_000, calibration_id="cal-a", x_mm=120, y_mm=-40,
+            yaw_mrad=100, uncertainty_mm=35,
+        )
+        attached = rt.spatial.spatial_memory.attach(robot, row["event_id"], geometry)
+        assert attached is not fictional
+        assert memory.get_camera_provenance(robot, event) == (None if fictional else camera)
+        assert not speaker.spoken and not rt.coordinator.has_motion_authority(robot)
+
+
+@pytest.mark.parametrize(("claim", "historical"), [
+    ("I saw the blue block yesterday.", True),
+    ("I spotted the blue block yesterday.", True),
+    ("I see the blue block.", False),
+], ids=["saw", "spotted", "current"])
+async def test_past_sighting(tmp_path, monkeypatch, claim, historical):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    stage = "save"
+    shown = []
+
+    def model(request):
+        messages = json.loads(request.content)["messages"]
+        context = json.loads(messages[1]["content"])
+        exchange = messages[-1] if messages[-1]["role"] == "tool" else None
+        if stage == "save":
+            if context.get("tool_results") or exchange:
+                return _say('{"action":"silence"}')
+            return _native_project_calls([{
+                "op": "promote_project", "title": "Block guessing game",
+                "summary": context["text"], "next_experiment": "Guess the next moved block.",
+            }])
+        game, = context["active_projects"]
+        if stage == "record":
+            if context.get("tool_results"):
+                return _say('{"action":"silence"}')
+            if exchange is None:
+                return tool("look", {"focus": "blue block"}, "desk-view")
+            assert exchange["tool_name"] == "look"
+            return _native_project_calls([{
+                "op": "update_project", "project_id": game["id"],
+                "expected_revision": game["revision"], "look_call_id": "desk-view",
+            }])
+        observation = game["observation"]
+        assert observation["label"] == "blue block" and observation["historical_not_current"]
+        shown.append(observation)
+        if exchange is None:
+            assert not context.get("tool_results")
+            return tool("look", {"focus": "blue block"}, "desk-view")
+        assert exchange["tool_name"] == "look"
+        return _say(json.dumps({"action": "speak", "text": claim}))
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, ask, projects),
+    ):
+        await post(f"{UI}/permissions", {"camera_enabled": True})
+        await post(f"{UI}/media/source", {"source": "virtual_desk"})
+        await post(f"{UI}/desk/action", {
+            "action": "move_object", "name": "blue block", "x_mm": 520, "y_mm": 300,
+        })
+        saved = await ask("game-start", SAVE_TEXT)
+        card, = await projects()
+        assert saved["tool_results"][0]["ok"] and card["summary"] == SAVE_TEXT
+        stage = "record"
+        recorded = await ask("game-look", "Look at the blue block and save what you see.")
+        look_receipt, record_receipt = recorded["tool_results"]
+        assert look_receipt["ok"] and look_receipt["data"]["visible_matches"] == ["blue block"]
+        assert record_receipt["ok"] and record_receipt["data"]["observation_recorded"]
+        past, = await projects()
+        assert past["id"] == card["id"] and past["revision"] == card["revision"] + 1
+        assert past["observed_label"] == "blue block" and past["observation_event_id"]
+        assert not rt.conversation.speaker.spoken
+        now += 86400
+        previous = rt.device_sessions.current("robot-01")
+        assert not (await post(f"{UI}/desk/action", {"action": "swap_body"}))["desk"]["objects"]
+        empty = rt.device_sessions.current("robot-01")
+        assert empty.session_epoch != previous.session_epoch
+        stage = "reply"
+        reply = await ask("desk-after-swap", "What do you remember, and what can you see now?")
+        missed, = reply["tool_results"]
+        data = missed["data"]
+        assert missed["ok"] and data["captured"] and data["source"] == "virtual_desk"
+        assert not data["detected"] and not data["visible_matches"] and not data["boxes"]
+        assert data["source_epoch"] != look_receipt["data"]["source_epoch"]
+        assert shown and await projects() == [past] and not reply["motor_authorized"]
+        delivered = [text for _, text in rt.conversation.speaker.spoken]
+        if historical:
+            assert reply["text"] == claim and delivered == [claim]
+        else:
+            assert claim not in delivered and reply["text"] != claim
