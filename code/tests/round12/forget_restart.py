@@ -18,6 +18,7 @@ SECRET = "Synthetic cobalt acorn 731."
 SURVIVOR = "Synthetic amber notebook 852."
 PEER_NOTE = "Synthetic peer violet compass 963."
 QUERY = "Read my two notes."
+LATER_QUERY = "What are we working on now?"
 
 
 @asynccontextmanager
@@ -31,6 +32,8 @@ async def _session(tmp_path, token):
         payload = json.loads(request.content)
         prompts.append(payload)
         context = json.loads(payload["messages"][-1]["content"])
+        if context["text"] == LATER_QUERY:
+            return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
         if not context.get("tool_results"):
             call = {
                 "id": "s07-recall",
@@ -57,8 +60,8 @@ async def _session(tmp_path, token):
             async def delete(path):
                 return await client.delete(path, headers=auth)
 
-            async def ask(event):
-                return await post(f"/v1/pet/{RID}/turn", {"event_id": event, "text": QUERY})
+            async def ask(event, text=QUERY):
+                return await post(f"/v1/pet/{RID}/turn", {"event_id": event, "text": text})
 
             yield rt, get, post, delete, ask, prompts
 
@@ -67,6 +70,22 @@ def _episodes(reply):
     row, = reply.raise_for_status().json()["tool_results"]
     assert row["name"] == "recall" and row["ok"]
     return {item["event_id"]: item["summary"] for item in row["data"]["episodes"]}
+
+
+async def _export_context(get, prompts, api, expected):
+    before = len(prompts)
+    data = (await get(api + "/context")).raise_for_status().json()
+    assert data["robot_id"] == RID and data["local_only"] and not data["motor_authorized"]
+    assert len(prompts) == before  # local operator snapshot, not a model request
+    context = data["context"]
+    actual = {item["id"]: item["summary"] for item in context.get("active_projects", [])}
+    assert actual == expected
+    packed = json.dumps(data)
+    assert SURVIVOR in packed and PEER_NOTE not in packed
+    assert (SECRET in packed) is (SECRET in expected.values())
+    print("operator context", len(actual), "source secret", SECRET in packed,
+          "unrelated", SURVIVOR in packed)
+    return data
 
 
 def _habit_keys(memory):
@@ -87,6 +106,11 @@ async def test_joined_forget_read_review_and_reopen(tmp_path, monkeypatch, forge
                 robot, event, content, kind="heard_human", source_robot=robot, witnessed=True,
             )
         project = memory.create_project(RID, "Synthetic project", SECRET, source_event_id=EVENT)
+        keep_project = memory.create_project(
+            RID, "Independent project", SURVIVOR, source_event_id=KEEP,
+        )
+        original = {project.id: SECRET, keep_project.id: SURVIVOR}
+        await _export_context(get, prompts, api, original)
         outcome = memory.record_outcome(
             RID, event_id=EVENT, cue=SECRET, chosen_action="speak", outcome="spoken_confirmed",
         )
@@ -193,18 +217,51 @@ async def test_joined_forget_read_review_and_reopen(tmp_path, monkeypatch, forge
     assert rt.process_shutdown_confirmed
     async with _session(tmp_path, token) as (fresh, get, post, _, ask, prompts):
         assert (await get(review_path)).status_code == 410
+        expected_export = {keep_project.id: SURVIVOR} if forget_target else original
+        await _export_context(get, prompts, api, expected_export)
         listing = (await get(api + "/memories")).raise_for_status().json()["records"]
         assert {row["event_id"]: row["summary"] for row in listing} == (
             {KEEP: SURVIVOR} if forget_target else {EVENT: SECRET, KEEP: SURVIVOR}
         )
+        assert fresh is not rt and fresh.memory is not memory
+        assert fresh.memory.root == memory.root and not prompts
         response = await ask("s07-reopened")
         expected = {KEEP: SURVIVOR} if forget_target else {EVENT: SECRET, KEEP: SURVIVOR}
         assert _episodes(response) == expected
+        first, followup = prompts
+        initial_context = json.loads(first["messages"][-1]["content"])
+        recall_context = json.loads(followup["messages"][-1]["content"])
+        assert initial_context["text"] == recall_context["text"] == QUERY
+        assert not initial_context.get("tool_results")
+        recalled, = recall_context["tool_results"]
+        assert recalled == response.json()["tool_results"][0]
+        assert {
+            item["event_id"]: item["summary"] for item in recalled["data"]["episodes"]
+        } == expected
+        assert SURVIVOR in json.dumps(followup) and PEER_NOTE not in json.dumps(prompts)
         assert (SECRET in json.dumps(prompts)) is not forget_target
+
+        # A distinct later ordinary owner turn, not a replay or another Recall.
+        later = (await ask("s07-later-prompt", LATER_QUERY)).raise_for_status().json()
+        assert later["action"] == "silence" and not later["tool_results"]
+        assert len(prompts) == 3
+        later_context = json.loads(prompts[-1]["messages"][-1]["content"])
+        assert later_context["text"] == LATER_QUERY and not later_context.get("tool_results")
+        assert PEER_NOTE not in json.dumps(prompts[-1])
+        assert (SECRET in json.dumps(prompts[-1])) is not forget_target
+        shown_projects = later_context.get("active_projects", [])
+        assert {p["id"]: p["summary"] for p in shown_projects} == expected_export
+        assert any(p["id"] == project.id and p["summary"] == SECRET
+                   for p in shown_projects) is not forget_target
+        if forget_target:
+            assert SECRET not in json.dumps(first) and SECRET not in json.dumps(followup)
+        print("S07 later provider", forget_target, "exact recall", expected,
+              "later projects", len(shown_projects), "peer marker absent")
         assert fresh.memory.get_episode(RID, KEEP).summary == SURVIVOR
         assert ("feedback_signal" in _habit_keys(fresh.memory)) is not forget_target
         project_after = fresh.memory.get_project(RID, project.id)
         assert (project_after is None) is forget_target
+        assert fresh.memory.get_project(RID, keep_project.id).summary == SURVIVOR
         selected = await post(api + "/review-selection", {"outcome_id": outcome.id})
         assert selected.status_code == (404 if forget_target else 200)
         assert not fresh.conversation.speaker.spoken
