@@ -3960,7 +3960,7 @@ async def test_status_transport_delay_adds_to_ranging_freshness_at_both_gates(
     "jaw", ["settles", "read_error", "unsettled"], ids=["False", "True", "unsettled"],
 )
 async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
-    settings, tmp_path, jaw, capsys,
+    settings, tmp_path, jaw, capsys, simulated_motion_clock,
 ):
     import json
 
@@ -3988,7 +3988,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     down_angle = calibration.get("lift_down", 60)
     commanded_grip = 90
     commanded_lift = calibration.get("lift_up", 110)
-    open_ack_at = None
+    open_ack_at = halt_at = None
     open_polls = 0
     trace = []
     orig_cmd = head.command
@@ -3997,7 +3997,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     async def status():
         nonlocal open_polls
         body = await orig_status()
-        head._watchdog(round(time.monotonic() * 1000))
+        head._watchdog(round(simulated_motion_clock.now_s * 1000))
         settled = True
         grip_now = commanded_grip
         if f"grip {open_angle}" in head.commands and f"lift {down_angle}" not in head.commands:
@@ -4009,7 +4009,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
                 settled = False
             elif open_polls < 3:
                 grip_now = min(120, open_angle + 4)
-                settled = False
+                settled = open_polls == 2
             if open_polls <= 3:
                 trace.append(("sample", grip_now, commanded_grip, settled))
         body["armed"] = head.armed
@@ -4022,16 +4022,18 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         return body
 
     async def command(value):
-        nonlocal commanded_grip, commanded_lift, open_ack_at
+        nonlocal commanded_grip, commanded_lift, open_ack_at, halt_at
+        if value == "halt" and halt_at is None:
+            halt_at = simulated_motion_clock.now_s
         servo = value.startswith(("grip ", "lift "))
         if servo:
             trace.append(("attempt", value, open_polls))
         if value == f"lift {down_angle}":
-            assert jaw == "settles"
+            assert jaw == "settles" and commanded_grip == open_angle
             assert open_polls >= 3, "lift down sent before settled open jaw status"
         receipt = await orig_cmd(value)
         if value == f"grip {open_angle}" and open_ack_at is None:
-            open_ack_at = asyncio.get_running_loop().time()
+            open_ack_at = simulated_motion_clock.now_s
         if servo:
             trace.append(("returned", value, open_polls))
         if value.startswith("grip "):
@@ -4044,7 +4046,8 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 
     async def wait_for_frame(robot_id, after, *, sources, timeout_s):
         frames[:] = [SimpleNamespace(
-            source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
+            source="proactive", jpeg=await head.snapshot(),
+            received_at=simulated_motion_clock.now_s,
         )]
         return frames[0]
 
@@ -4081,7 +4084,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
             else:
                 assert job.error == "TimeoutError"
                 # An early adapter timeout can produce the same error after three samples.
-                assert asyncio.get_running_loop().time() - open_ack_at >= _RELIEF_WAIT_S
+                assert halt_at is not None and halt_at - open_ack_at >= _RELIEF_WAIT_S
                 assert trace[-3:] == [("sample", open_angle, open_angle, False)] * 3
             assert open_polls >= 1
             assert not any(row[:2] == ("attempt", f"lift {down_angle}") for row in trace)
