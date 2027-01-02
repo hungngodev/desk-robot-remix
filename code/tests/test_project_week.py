@@ -1779,6 +1779,7 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
 
 @pytest.mark.parametrize("case", [
     "visible-late-corrected", "hidden-late-corrected",
+    "hidden-reshown-corrected",
     "visible", "hidden", "visible-corrected", "hidden-corrected", "visible-quiet",
 ])
 async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, capsys, case):
@@ -1789,6 +1790,7 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
     edits = []
     previews = []
     late = case.endswith("-late-corrected")
+    reshow = case == "hidden-reshown-corrected"
     title = "Moon puzzle"
     corrected = case.endswith("-corrected")
     hidden = case.startswith("hidden")
@@ -1806,6 +1808,13 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             assert prior["revision"] == 1 and not prior["created"]
             shown = {p["id"]: p["revision"] for p in ctx["active_projects"]}
             previews.append(shown.get(prior["project_id"]))
+            if reshow:
+                current = next(p for p in ctx["active_projects"] if p["id"] == game.id)
+                assert (current["revision"], current["summary"]) == (2, "Keep green.")
+                return _native_project_calls([{
+                    "op": "update_project", "project_id": game.id,
+                    "next_experiment": "Compare green shapes.",
+                }], prefix="revise")
             if shown.get(prior["project_id"], 1) > 1:
                 return _say('{"action":"silence"}')
             edit = {
@@ -1820,12 +1829,13 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
         game = rt.memory.create_project(_ROBOT, title, "Try red.")
         if hidden:
             for i in range(5):
-                rt.memory.create_project(_ROBOT, f"Sketch {i}", reconsider_at=1)
+                rt.memory.create_project(_ROBOT, f"Sketch {i}", reconsider_at=1, now=1)
         execute = ActiveToolRegistry.execute_batch
 
         async def correct():
             await post(f"{_API}/projects/{game.id}", {
                 "expected_revision": 1, "summary": "Keep green.",
+                **({"reconsider_at": 1} if reshow else {}),
             })
 
         async def after_lookup(registry, calls, *args, **kwargs):
@@ -1858,6 +1868,12 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
         assert saved.summary == ("Keep green." if corrected else "Try blue."), (
             previews, attempts, edits, saved.summary, saved.revision,
         )
+        if reshow:
+            assert previews == [2], (previews, attempts)
+            assert edits == [(True, "project_updated")]
+            assert (saved.revision, saved.next_experiment) == (3, "Compare green shapes.")
+            assert not rt.conversation.speaker.spoken
+            return
         assert saved.revision == 2
         if late:
             # A visible owner edit may retire the in-flight turn before a receipt.
