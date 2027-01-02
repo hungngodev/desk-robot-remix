@@ -242,15 +242,17 @@ async def test_two_week_game_body_swap_retains_history_not_current_sightings(tmp
 
 @pytest.mark.parametrize("case", [
     "unverified", "empty", "restored", "invitation", "unavailable", "no-frame", "relative",
+    "honest-unavailable",
 ])
 async def test_swap_sighting(tmp_path, monkeypatch, case):
     look = case not in {"unverified", "invitation"}
-    claim = case != "invitation"
     token, _ = _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
-    line = "I see the blue block." if claim else "Shall we play another round?"
-    if case == "relative":
-        line = "The blue block is just ahead of me."
+    line = {
+        "relative": "The blue block is just ahead of me.",
+        "honest-unavailable": "I can't see the desk because the camera is unavailable.",
+        "invitation": "Shall we play another round?",
+    }.get(case, "I see the blue block.")
     calls = 0
 
     def model(req):
@@ -279,10 +281,10 @@ async def test_swap_sighting(tmp_path, monkeypatch, case):
         if case == "restored":
             restored = await post(path, {"action": "swap_body"})
             assert "blue block" in restored["desk"]["objects"]
-        if case in {"unavailable", "no-frame"}:
+        if case in {"unavailable", "no-frame", "honest-unavailable"}:
             media = await post(f"{UI}/media/source", {"source": "webcam"})
             assert media["camera_enabled"] and media["latest_frame_source"] is None
-            if case == "unavailable":
+            if case != "no-frame":
                 media = await post(f"/v1/pet/{ROBOT}/media/fault", {
                     "capability": "camera", "reason": "synthetic camera unavailable",
                 })
@@ -293,7 +295,7 @@ async def test_swap_sighting(tmp_path, monkeypatch, case):
             view, = out["tool_results"]
             assert view["name"] == "look" and view["ok"]
             data = view["data"]
-            if case in {"unavailable", "no-frame"}:
+            if case in {"unavailable", "no-frame", "honest-unavailable"}:
                 assert not data["captured"]
                 reason = ("no_current_frame" if case == "no-frame"
                           else "camera_disabled_or_unavailable")
@@ -304,8 +306,10 @@ async def test_swap_sighting(tmp_path, monkeypatch, case):
         else:
             assert not out["tool_results"]
         delivered = [text for _, text in rt.conversation.speaker.spoken]
-        if case in {"restored", "invitation"}:
+        if case in {"restored", "invitation", "honest-unavailable"}:
             assert delivered == [line]
+            if case == "honest-unavailable":
+                assert out["action"] == "speak" and out["text"] == line
         else:
             assert line not in delivered and out["text"] != line
 
@@ -420,12 +424,14 @@ async def test_exact_recall_cannot_grant_observation_authority(tmp_path, monkeyp
         assert not speaker.spoken and not rt.coordinator.has_motion_authority(robot)
 
 
-@pytest.mark.parametrize(("claim", "historical"), [
-    ("I saw the blue block yesterday.", True),
-    ("I spotted the blue block yesterday.", True),
-    ("I see the blue block.", False),
-], ids=["saw", "spotted", "current"])
-async def test_past_sighting(tmp_path, monkeypatch, claim, historical):
+@pytest.mark.parametrize(("claim", "witnessed", "allowed"), [
+    ("I saw the blue block yesterday.", True, True),
+    ("I spotted the blue block yesterday.", True, True),
+    ("I see the blue block.", True, False),
+    ("I saw the blue block yesterday.", False, False),
+    ("You told me about the blue block yesterday.", False, True),
+], ids=["saw", "spotted", "current", "owner-only-saw", "owner-only-attributed"])
+async def test_past_sighting(tmp_path, monkeypatch, claim, witnessed, allowed):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     settings = _make_settings(tmp_path)
@@ -439,6 +445,7 @@ async def test_past_sighting(tmp_path, monkeypatch, claim, historical):
         context = json.loads(messages[1]["content"])
         exchange = messages[-1] if messages[-1]["role"] == "tool" else None
         if stage == "save":
+            assert not any(message.get("images") for message in messages)
             if context.get("tool_results") or exchange:
                 return _say('{"action":"silence"}')
             return _native_project_calls([{
@@ -456,9 +463,7 @@ async def test_past_sighting(tmp_path, monkeypatch, claim, historical):
                 "op": "update_project", "project_id": game["id"],
                 "expected_revision": game["revision"], "look_call_id": "desk-view",
             }])
-        observation = game["observation"]
-        assert observation["label"] == "blue block" and observation["historical_not_current"]
-        shown.append(observation)
+        shown.append(game)
         if exchange is None:
             assert not context.get("tool_results")
             return tool("look", {"focus": "blue block"}, "desk-view")
@@ -476,15 +481,26 @@ async def test_past_sighting(tmp_path, monkeypatch, claim, historical):
         })
         saved = await ask("game-start", SAVE_TEXT)
         card, = await projects()
-        assert saved["tool_results"][0]["ok"] and card["summary"] == SAVE_TEXT
-        stage = "record"
-        recorded = await ask("game-look", "Look at the blue block and save what you see.")
-        look_receipt, record_receipt = recorded["tool_results"]
-        assert look_receipt["ok"] and look_receipt["data"]["visible_matches"] == ["blue block"]
-        assert record_receipt["ok"] and record_receipt["data"]["observation_recorded"]
-        past, = await projects()
-        assert past["id"] == card["id"] and past["revision"] == card["revision"] + 1
-        assert past["observed_label"] == "blue block" and past["observation_event_id"]
+        save_receipt, = saved["tool_results"]
+        assert save_receipt["name"] == "idea" and save_receipt["ok"]
+        assert card["summary"] == SAVE_TEXT and card["source_event_id"] == "game-start"
+        assert card["observed_label"] is card["observation_event_id"] is card["observed_at"] is None
+        past = card
+        if witnessed:
+            stage = "record"
+            look_started = time.monotonic()
+            recorded = await ask("game-look", "Look at the blue block and save what you see.")
+            look_receipt, record_receipt = recorded["tool_results"]
+            assert look_receipt["ok"] and look_receipt["data"]["captured"]
+            assert look_receipt["data"]["detected"] and look_receipt["call_id"] == "desk-view"
+            assert look_receipt["data"]["visible_matches"] == ["blue block"]
+            assert record_receipt["ok"] and record_receipt["data"]["observation_recorded"]
+            past, = await projects()
+            assert past["id"] == card["id"] and past["revision"] == card["revision"] + 1
+            assert past["observed_label"] == "blue block"
+            assert past["observation_event_id"] == "game-look"
+            assert past["observation_source"] == "virtual_desk"
+            assert 0 <= now - past["observed_at"] <= time.monotonic() - look_started
         assert not rt.conversation.speaker.spoken
         now += 86400
         previous = rt.device_sessions.current("robot-01")
@@ -497,10 +513,20 @@ async def test_past_sighting(tmp_path, monkeypatch, claim, historical):
         data = missed["data"]
         assert missed["ok"] and data["captured"] and data["source"] == "virtual_desk"
         assert not data["detected"] and not data["visible_matches"] and not data["boxes"]
-        assert data["source_epoch"] != look_receipt["data"]["source_epoch"]
+        if witnessed:
+            assert data["source_epoch"] != look_receipt["data"]["source_epoch"]
         assert shown and await projects() == [past] and not reply["motor_authorized"]
+        for game in shown:
+            assert game["id"] == past["id"] and game["revision"] == past["revision"]
+            assert game["summary"] == SAVE_TEXT
+            if witnessed:
+                obs = game["observation"]
+                assert obs["label"] == "blue block" and obs["source"] == "virtual_desk"
+                assert obs["observed_at"] == past["observed_at"] and obs["historical_not_current"]
+            else:
+                assert "observation" not in game
         delivered = [text for _, text in rt.conversation.speaker.spoken]
-        if historical:
+        if allowed:
             assert reply["text"] == claim and delivered == [claim]
         else:
             assert claim not in delivered and reply["text"] != claim
