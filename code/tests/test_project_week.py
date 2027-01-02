@@ -1780,6 +1780,7 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
 @pytest.mark.parametrize("case", [
     "visible-late-corrected", "hidden-late-corrected",
     "hidden-reshown-corrected",
+    "hidden-explicit", "hidden-explicit-corrected", "hidden-guessed-corrected",
     "visible", "hidden", "visible-corrected", "hidden-corrected", "visible-quiet",
 ])
 async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, capsys, case):
@@ -1820,6 +1821,11 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             edit = {
                 "op": "update_project", "project_id": prior["project_id"], "summary": "Try blue.",
             }
+            if case.startswith(("hidden-explicit", "hidden-guessed")):
+                assert prior["project_id"] == game.id and game.id not in shown
+                assert "Keep green." not in request.content.decode()
+                # Only the r1 receipt is visible. Guessing r2 is not seeing r2.
+                edit["expected_revision"] = prior["revision"] + int("guessed" in case)
             if case == "visible-quiet":
                 edit["on_success"] = {"action": "silence"}
             return _native_project_calls([edit], prefix="revise")
