@@ -1781,10 +1781,11 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
     "visible-late-corrected", "hidden-late-corrected",
     "visible", "hidden", "visible-corrected", "hidden-corrected", "visible-quiet",
 ])
-async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, case):
+async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, capsys, case):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     rounds = []
+    attempts = []
     edits = []
     late = case.endswith("-late-corrected")
     title = "Moon puzzle"
@@ -1830,8 +1831,11 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
                 return await execute(registry, calls, *args, **kwargs)
             call = calls[0]
             updating = (
-                call.arguments.get("project_id") == game.id and call.arguments["op"] == "update_project"
+                call.arguments.get("project_id") == game.id
+                and call.arguments.get("op") == "update_project"
             )
+            if updating:
+                attempts.append(call.arguments.get("expected_revision"))
             if late and updating:
                 await correct()
             results = await execute(registry, calls, *args, **kwargs)
@@ -1851,7 +1855,12 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
         )
         assert saved.revision == 2
         if late:
-            assert edits == [(False, "project_revision_conflict")]
+            # A visible owner edit may retire the in-flight turn before a receipt.
+            assert len(attempts) == 1
+            assert edits in ([], [(False, "project_revision_conflict")])
+            assert not rt.conversation.speaker.spoken
+            with capsys.disabled():
+                print(case, attempts, edits, state.last_initiative_suppression)
         elif not corrected:
             assert edits == [(True, "project_updated")]
         if case in {"visible", "visible-quiet"}:
