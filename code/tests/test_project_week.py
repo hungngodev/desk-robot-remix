@@ -683,6 +683,8 @@ async def test_idle_look_supports_only_its_observed_object(
     ([["look"]], "The red mug is visible.", False),
     ([["look"]], "I see a blue block.", False),
     ([["look"]], "A blue key is visible.", True),
+    pytest.param([["look"]], "I saw a blue key just now.", True, id="just-seen"),
+    pytest.param([["look"]], "I saw a blue key yesterday.", False, id="invented-yesterday"),
     ([["look"]], "Is a blue block visible?", True),
     ([["look"]], "My next idea is on hold.", True),
     ([["look"]], "The game is on the calendar.", True),
@@ -739,6 +741,8 @@ async def test_desk_claims_are_independent_of_tool_batching(
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
         async with _project_app(settings, token, provider) as (rt, post, ask, _):
             await _set_scene(post, "red_tape_blue_keys")
+            if claim.startswith("I saw a blue key"):
+                assert rt.memory.count(_ROBOT) == 0 and not rt.memory.list_projects(_ROBOT)
             head = rt.coordinator.heads[_ROBOT]
             snapshot = head.snapshot
 
@@ -758,15 +762,62 @@ async def test_desk_claims_are_independent_of_tool_batching(
             assert capture.await_count == sum(bool({"look", "survey"} & set(b)) for b in batches)
 
 
+@pytest.mark.parametrize("yesterday", [True, False], ids=["past-hit", "today-only"])
+async def test_current_look_does_not_backdate_a_sighting(tmp_path, monkeypatch, yesterday):
+    from desk_robot.memory import yesterday_local_window
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = load_settings(Path(__file__).parents[1] / "config/virtual-pet.toml", overrides={
+        "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+    })
+    now = time.mktime((2026, 2, 3, 12, 0, 0, 0, 0, -1))
+    monkeypatch.setattr(time, "time", lambda: now)
+    start, end = yesterday_local_window(now)
+    claim = "I saw a blue key yesterday."
+    prompts = []
+
+    def model(request):
+        prompts.append(_activity_prompt(request))
+        if len(prompts) == 1:
+            recall = {"id": "history", "function": {"name": "recall", "arguments": {
+                "op": "search", "scope": "memory", "query": "blue key yesterday",
+            }}}
+            return httpx.Response(200, json={"message": {"tool_calls": [recall, _look_call()]}})
+        return _say(json.dumps({"action": "speak", "text": claim}))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider:
+        async with _project_app(settings, token, provider) as (rt, post, ask, projects):
+            await _set_scene(post, "red_tape_blue_keys")
+            assert rt.memory.remember(
+                _ROBOT, "key-note", "I saw a blue key.", kind="scene", witnessed=True,
+                source_robot=_ROBOT, observed_at=(start + end) / 2 if yesterday else now - 60,
+            )
+            answer = await ask("check-history", "Did you see a blue key yesterday? Look again now.")
+            _, final = prompts
+            results = final["tool_results"]
+            assert len(results) == 2 and all(row["ok"] for row in results)
+            data = {row["name"]: row["data"] for row in results}
+            assert data["look"]["captured"] and data["look"]["visible_matches"] == ["blue key"]
+            episodes = data["recall"]["memory_recall"]["episodes"]
+            assert [e["event_id"] for e in episodes] == (["key-note"] if yesterday else [])
+            assert data["recall"]["memory_recall"]["matched"] is yesterday
+            assert not await projects() and not rt.coordinator.has_motion_authority(_ROBOT)
+            returned = answer["text"] == claim
+            spoken = (_ROBOT, claim) in rt.conversation.speaker.spoken
+            assert (returned, spoken) == (yesterday, yesterday), (returned, spoken)
+
+
 @pytest.mark.parametrize("backend", ["desk", "mujoco"])
-@pytest.mark.parametrize(("scene", "hide", "expected"), [
-    ("default", ("blue keys",), "red key"),
-    ("red_tape_blue_keys", (), "blue key"),
-    ("default", (), None),
-    ("red_tape_blue_keys", ("blue keys",), None),
+@pytest.mark.parametrize(("scene", "hide", "expected", "report_past"), [
+    ("default", ("blue keys",), "red key", False),
+    ("red_tape_blue_keys", (), "blue key", False),
+    ("default", (), None, False),
+    ("red_tape_blue_keys", ("blue keys",), None, False),
+    pytest.param("red_tape_blue_keys", (), "blue key", True, id="supported-yesterday"),
 ])
 async def test_game_uses_only_a_unique_past_sighting_after_restart(
-    tmp_path, monkeypatch, backend, scene, hide, expected,
+    tmp_path, monkeypatch, backend, scene, hide, expected, report_past,
 ):
     if backend == "mujoco":
         pytest.importorskip("mujoco")
@@ -776,11 +827,20 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
         "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
         "virtual_world": backend,
     })
-    receipts = []
+    receipts, directed = [], []
     prediction = {"op": "promote_project", "title": "Guessing game",
                   "next_experiment": "I predict the next key I see will be red."}
 
     def model(request):
+        messages = json.loads(request.content)["messages"]
+        context = json.loads(messages[1]["content"])
+        if context["role"] == "human":
+            directed.append(messages)
+            if len(directed) == 1:
+                return httpx.Response(200, json={"message": {"tool_calls": [_look_call()]}})
+            if report_past:
+                return _say('{"action":"speak","text":"I saw a blue key yesterday."}')
+            return _say('{"action":"silence"}')
         context = _activity_prompt(request)
         if results := context.get("tool_results"):
             result = results[-1]
@@ -812,7 +872,10 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as client:
         for day in (1, 2, 3):
-            async with _project_app(settings, token, client) as (rt, post, _, projects):
+            if day == 3:
+                tomorrow = time.time() + 86400
+                monkeypatch.setattr(time, "time", lambda now=tomorrow: now)
+            async with _project_app(settings, token, client) as (rt, post, ask, projects):
                 if day == 2:
                     await _set_scene(post, scene, hide)
                 await _opportunity(rt)
@@ -828,11 +891,34 @@ async def test_game_uses_only_a_unique_past_sighting_after_restart(
                     assert game["last_verified_step"] == ""
                     assert game["revision"] == first["revision"] + bool(expected)
                     assert game["observed_label"] == expected
+                    saved = game
                 else:
                     words = {"red key": "I guessed right!", "blue key": "Why blue?"}
                     assert rt.conversation.speaker.spoken == (
                         [(_ROBOT, words[expected])] if expected else []
                     )
+                    await _set_scene(post, hide=("red keys", "blue keys"))
+                    answer = await ask(
+                        "game-history", "Which keys did we see yesterday? Check again now.",
+                    )
+                    first_prompt, second_prompt = directed
+                    for messages in (first_prompt, second_prompt):
+                        prior, = json.loads(messages[1]["content"])["active_projects"]
+                        assert prior["id"] == saved["id"] and prior["revision"] == saved["revision"]
+                        if expected:
+                            past = prior["observation"]
+                            assert past["historical_not_current"]
+                            assert past["source"] == "virtual_desk"
+                            assert past["label"] == expected
+                            assert past["observed_at"] == saved["observed_at"]
+                        else:
+                            assert not prior.get("observation")
+                    assert second_prompt[-1]["role"] == "tool"
+                    assert "No matching items in view" in second_prompt[-1]["content"]
+                    assert await projects() == [saved]
+                    if report_past:
+                        assert answer["text"] == "I saw a blue key yesterday."
+                        assert rt.conversation.speaker.spoken[-1] == (_ROBOT, answer["text"])
 
 
 @pytest.mark.parametrize("question", [None, "What can you see right now?"])
@@ -1075,14 +1161,16 @@ async def test_project_selects_one_observed_subject_from_a_survey(
         assert not rt.conversation.speaker.spoken
 
 
-@pytest.mark.parametrize("case", ["focused", "parallel", "ambiguous", "empty"])
+@pytest.mark.parametrize("case", [
+    "focused", "hide_after_focus", "source_roundtrip", "parallel", "ambiguous", "empty",
+])
 async def test_project_survey_then_focus_preserves_only_the_latest_offer(
     tmp_path, monkeypatch, case,
 ):
     token, _ = _set_env_tokens(monkeypatch)
     seen = []
 
-    def model(request):
+    async def model(request):
         context = _activity_prompt(request)
         rows = context.get("tool_results", [])
         if not rows:
@@ -1099,11 +1187,29 @@ async def test_project_survey_then_focus_preserves_only_the_latest_offer(
                 assert len(json.loads(request.content)["messages"]) == 6
             assert "optional_idea_arguments_to_record_this_observation" not in rows[0]["data"]
             offer = rows[-1]["data"].get("optional_idea_arguments_to_record_this_observation")
-            seen.append(offer)
-            if case == "focused":
+            if case == "source_roundtrip":
                 assert offer == _record_view(context["active_projects"][0], "desk_view")
+                media, head = rt.virtual_media, rt.coordinator.heads[_ROBOT]
+                epoch = media.desk_epoch(_ROBOT)
+                revision, frame = media.desk_view_revision(_ROBOT), head.camera_identity
+                assert media.status(_ROBOT)["source"] == "virtual_desk"
+                for source in ("webcam", "virtual_desk"):
+                    meta = await post(f"/ui/api/pet/{_ROBOT}/media/source", {"source": source})
+                    assert meta["source"] == source
+                assert media.desk_epoch(_ROBOT) != epoch
+                assert media.desk_view_revision(_ROBOT) == revision
+                assert head.camera_identity == frame
+            elif case in ("focused", "hide_after_focus"):
+                assert offer == _record_view(context["active_projects"][0], "desk_view")
+                await post(f"/ui/api/pet/{_ROBOT}/desk/action", {
+                    "action": "set_occluded", "name": "red keys",
+                    "occluded": case == "hide_after_focus",
+                })
+            else:
+                assert not offer and "record_for_project" not in rows[-1]
+            seen.append(offer)
+            if offer:
                 return _native_project_calls([offer])
-            assert not offer and "record_for_project" not in rows[-1]
         return _say('{"action":"silence"}')
 
     async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, projects):
