@@ -268,6 +268,44 @@ def test_reopened_owner_words_survive_replaced_sighting(tmp_path, deleted):
 
 
 @pytest.mark.parametrize("edit_source", [False, True], ids=["book", "visitor"])
+async def test_camera_forget_keeps_owner_reminder_after_reopen(fleet, tokens, edit_source):
+    async with _camera_session(fleet, tokens, edit_source, "delete") as session:
+        rt, rid, _, mutate, _, client = session
+        change = rt.pet.states[rid].scene_checkpoint.change
+        source = rt.pet._stored_change_event_ids[(rid, id(change))]
+
+        async def create(event, message):
+            response = await client.post(f"/v1/pet/{rid}/reminders", json={
+                "trigger_kind": "visual", "trigger_query": "red notebook",
+                "source_event_id": event, "message": message,
+            })
+            row = rt.memory.get_standing_intent(response.raise_for_status().json()["id"])
+            assert row.source_event_id == event and row.state == "armed"
+            return row
+
+        linked = await create(source, "Show the visitor the notebook.")
+        owner = await create("packing-request", "Pack the notebook.")
+        assert linked.id != owner.id
+        await mutate()
+
+    fleet.pet_autostart_enabled = False
+    app = create_app(fleet)
+    async with app.router.lifespan_context(app):
+        fresh = app.state.runtime
+        assert fresh.memory is not rt.memory
+        assert fresh.memory.get_standing_intent(owner.id) == owner
+        assert fresh.memory.get_standing_intent(linked.id) == (None if edit_source else linked)
+        if edit_source:
+            fresh.pet.set_voice_monitor_ready(True)
+            speaker = SimulatedSpeaker(confirm_playback=True)
+            fresh.conversation.speaker = speaker
+            delivered = await match_stored_standing_cue(fresh.pet, rid, "Red notebook on desk")
+            assert delivered == [owner.id] and speaker.spoken == [(rid, owner.message)]
+            saved = fresh.memory.get_standing_intent(owner.id)
+            assert saved.state == "delivered" and saved.delivery_count == 1
+
+
+@pytest.mark.parametrize("edit_source", [False, True], ids=["book", "visitor"])
 @pytest.mark.parametrize("scope", ["private", "shared"])
 async def test_forget_keeps_fresh_bystander_protection(fleet, tokens, edit_source, scope):
     async with _camera_session(fleet, tokens, edit_source, "delete") as session:
