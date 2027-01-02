@@ -1486,8 +1486,17 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
                 await wake()
                 assert transport == ["session"] and speech_submissions == before
                 held = memory.get_standing_intent(timer.id)
-                assert (held.state, held.attempt_id) == ("armed", None)
                 block_timer = False
+                # Sample both due queues before a failed state check can hide recovery.
+                warm = memory.due_timer(robot.id)
+                reopened = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+                cold = reopened.due_timer(robot.id)
+                recovery = (
+                    held.state, held.attempt_id is None,
+                    warm is not None and warm.id == timer.id,
+                    cold is not None and cold.id == timer.id,
+                )
+                assert recovery == ("armed", True, True, True), recovery
             seq_queue.extend([12, 13])
             await wake()
             assert speech_submissions == [*before, timer.message]
