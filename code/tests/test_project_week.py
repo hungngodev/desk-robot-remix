@@ -1778,12 +1778,15 @@ async def test_owner_correction_does_not_replay_observation_reply(tmp_path, monk
 
 
 @pytest.mark.parametrize("case", [
+    "visible-late-corrected", "hidden-late-corrected",
     "visible", "hidden", "visible-corrected", "hidden-corrected", "visible-quiet",
 ])
 async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, case):
     token, _ = _set_env_tokens(monkeypatch)
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     rounds = []
+    edits = []
+    late = case.endswith("-late-corrected")
     title = "Moon puzzle"
     corrected = case.endswith("-corrected")
     hidden = case.startswith("hidden")
@@ -1817,19 +1820,40 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
                 rt.memory.create_project(_ROBOT, f"Sketch {i}", reconsider_at=1)
         execute = ActiveToolRegistry.execute_batch
 
-        async def after_lookup(*args, **kwargs):
-            results = await execute(*args, **kwargs)
-            if corrected and results[0].project_result == "project_existing":
-                await post(f"{_API}/projects/{game.id}", {
-                    "expected_revision": 1, "summary": "Keep green.",
-                })
+        async def correct():
+            await post(f"{_API}/projects/{game.id}", {
+                "expected_revision": 1, "summary": "Keep green.",
+            })
+
+        async def after_lookup(registry, calls, *args, **kwargs):
+            if len(calls) != 1 or calls[0].name != "idea":
+                return await execute(registry, calls, *args, **kwargs)
+            call = calls[0]
+            updating = (
+                call.arguments.get("project_id") == game.id and call.arguments["op"] == "update_project"
+            )
+            if late and updating:
+                await correct()
+            results = await execute(registry, calls, *args, **kwargs)
+            if corrected and not late and results[0].project_result == "project_existing":
+                await correct()
+            if updating:
+                result, = results
+                assert result.call_id == call.call_id
+                edits.append((result.ok, result.project_result))
             return results
 
         monkeypatch.setattr(ActiveToolRegistry, "execute_batch", after_lookup)
         state = await _opportunity(rt)
         saved = rt.memory.get_project(_ROBOT, game.id)
-        assert saved.summary == ("Keep green." if corrected else "Try blue.")
+        assert saved.summary == ("Keep green." if corrected else "Try blue."), (
+            edits, saved.summary, saved.revision,
+        )
         assert saved.revision == 2
+        if late:
+            assert edits == [(False, "project_revision_conflict")]
+        elif not corrected:
+            assert edits == [(True, "project_updated")]
         if case in {"visible", "visible-quiet"}:
             assert state.last_activity_decision == "tool_only"
             assert not rt.conversation.speaker.spoken
