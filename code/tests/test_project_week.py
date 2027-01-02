@@ -1795,6 +1795,9 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
     title = "Moon puzzle"
     corrected = case.endswith("-corrected")
     hidden = case.startswith("hidden")
+    emitted = []
+    supplied = {"hidden-explicit": 1, "hidden-explicit-corrected": 1,
+                "hidden-guessed-corrected": 2}.get(case)
 
     def model(request):
         ctx = _activity_prompt(request)
@@ -1808,7 +1811,10 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             prior = rows[0]["data"]
             assert prior["revision"] == 1 and not prior["created"]
             shown = {p["id"]: p["revision"] for p in ctx["active_projects"]}
-            previews.append(shown.get(prior["project_id"]))
+            assert prior["project_id"] == game.id
+            if supplied is not None:
+                assert game.id not in shown and "Keep green." not in request.content.decode()
+            previews.append(shown.get(game.id))
             if reshow:
                 current = next(p for p in ctx["active_projects"] if p["id"] == game.id)
                 assert (current["revision"], current["summary"]) == (2, "Keep green.")
@@ -1821,11 +1827,10 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             edit = {
                 "op": "update_project", "project_id": prior["project_id"], "summary": "Try blue.",
             }
-            if case.startswith(("hidden-explicit", "hidden-guessed")):
-                assert prior["project_id"] == game.id and game.id not in shown
-                assert "Keep green." not in request.content.decode()
+            if supplied is not None:
                 # Only the r1 receipt is visible. Guessing r2 is not seeing r2.
-                edit["expected_revision"] = prior["revision"] + int("guessed" in case)
+                edit["expected_revision"] = supplied
+                emitted.append((edit["project_id"], edit["expected_revision"]))
             if case == "visible-quiet":
                 edit["on_success"] = {"action": "silence"}
             return _native_project_calls([edit], prefix="revise")
@@ -1884,6 +1889,10 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
         if case in {"hidden", "hidden-corrected", "hidden-reshown-corrected"}:
             with capsys.disabled():
                 print(case, "preview", previews, "edit", edits, "reopened", observed)
+        if supplied is not None:
+            assert previews == [None] and emitted == [(game.id, supplied)], (previews, emitted)
+            assert len(attempts) == 1, attempts
+            assert len(edits) == 1 and edits[0][0] is not corrected, edits
         assert observed == expected, (previews, attempts, edits, observed)
         assert saved.summary == ("Keep green." if corrected else "Try blue."), (
             previews, attempts, edits, saved.summary, saved.revision,
