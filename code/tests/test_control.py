@@ -3964,6 +3964,8 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
 ):
     import json
 
+    from desk_robot.grasp_feedback import _RELIEF_WAIT_S
+
     calibration = json.loads(settings.robots[0].calibration.read_text())
     calibration.update(
         simulation_only=False, hold_seconds=3, robot_id="robot-01",
@@ -3986,6 +3988,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
     down_angle = calibration.get("lift_down", 60)
     commanded_grip = 90
     commanded_lift = calibration.get("lift_up", 110)
+    open_ack_at = None
     open_polls = 0
     trace = []
     orig_cmd = head.command
@@ -4019,7 +4022,7 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         return body
 
     async def command(value):
-        nonlocal commanded_grip, commanded_lift
+        nonlocal commanded_grip, commanded_lift, open_ack_at
         servo = value.startswith(("grip ", "lift "))
         if servo:
             trace.append(("attempt", value, open_polls))
@@ -4027,6 +4030,8 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
             assert jaw == "settles"
             assert open_polls >= 3, "lift down sent before settled open jaw status"
         receipt = await orig_cmd(value)
+        if value == f"grip {open_angle}" and open_ack_at is None:
+            open_ack_at = asyncio.get_running_loop().time()
         if servo:
             trace.append(("returned", value, open_polls))
         if value.startswith("grip "):
@@ -4068,13 +4073,17 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
             print("Synthetic jaw:", jaw, trace, open_polls, job._terminal_stop)
         assert job.state == "failed"
         assert job._terminal_stop == "acknowledged"
+        assert ("returned", f"grip {open_angle}", 0) in trace
+        assert open_ack_at is not None
         if jaw != "settles":
             if jaw == "read_error":
                 assert "commanded target not confirmed" in job.error
             else:
                 assert job.error == "TimeoutError"
+                # An early adapter timeout can produce the same error after three samples.
+                assert asyncio.get_running_loop().time() - open_ack_at >= _RELIEF_WAIT_S
                 assert trace[-3:] == [("sample", open_angle, open_angle, False)] * 3
-            assert open_polls >= 1 and ("returned", f"grip {open_angle}", 0) in trace
+            assert open_polls >= 1
             assert not any(row[:2] == ("attempt", f"lift {down_angle}") for row in trace)
             assert f"lift {down_angle}" not in head.commands
         else:
