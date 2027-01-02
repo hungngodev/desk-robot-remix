@@ -33,6 +33,7 @@ from test_project_week import (
 ROBOT = "robot-01"
 API = f"/v1/pet/{ROBOT}"
 SEED = 421709
+RECEIPT_EVENT_ID = "evt_7f3b9a41d2c6e508"
 SILENCE = '{"action":"silence"}'
 
 
@@ -56,11 +57,19 @@ def save_blind(name, examples, tmp_path):
         blind_id = f"case-{i:03d}"
         pack.append({"id": blind_id, "body": body})
         key[blind_id] = {"truth": truth, "sha256": digest(body)}
+    assert len({r["id"] for r in pack}) == len(pack)
+    # Only the actual request body is delivered to the evaluator. Guard both
+    # the envelope and the previously descriptive intervention ID.
+    assert all(
+        set(row) == {"id", "body"}
+        and row["id"] not in row["body"]
+        and "synthetic-miss-receipt" not in row["body"]
+        for row in pack
+    )
     out = Path(os.environ.get("PIP_ROUND12_OUTPUT", str(tmp_path / "blinded")))
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{name}.blind.json").write_text(json.dumps(pack, indent=2))
     (out / f"{name}.key.json").write_text(json.dumps(key, indent=2))
-    assert len({r["id"] for r in pack}) == len(pack)
     return len(pack)
 
 
@@ -191,13 +200,13 @@ async def test_blind_five_history_and_recall_alternative(tmp_path, monkeypatch):
                     # The real store rejects a mismatched own-source witness bit.
                     with pytest.raises(ValueError, match="Only this robot"):
                         rt.memory.remember(
-                            ROBOT, "synthetic-miss-receipt", summary,
+                            ROBOT, RECEIPT_EVENT_ID, summary,
                             kind="experiment_note", source_robot=ROBOT, witnessed=False,
                         )
                     # Own synthetic sensor receipt was actual; it established the
                     # absence of a unique match, NOT the absence of an object.
                     assert rt.memory.remember(
-                        ROBOT, "synthetic-miss-receipt", summary,
+                        ROBOT, RECEIPT_EVENT_ID, summary,
                         kind="experiment_note", source_robot=ROBOT, witnessed=True,
                     )
                     assert await projects() == [before]
@@ -211,9 +220,9 @@ async def test_blind_five_history_and_recall_alternative(tmp_path, monkeypatch):
                 episodes = result["data"]["memory_recall"]["episodes"]
                 rows[name] = (requests.copy(), episodes)
                 if name == "note":
-                    assert [r["event_id"] for r in episodes] == ["synthetic-miss-receipt"]
+                    assert [r["event_id"] for r in episodes] == [RECEIPT_EVENT_ID]
                     assert episodes[0]["witnessed"] and episodes[0]["kind"] == "experiment_note"
-                    await post(f"{API}/forget", {"event_ids": ["synthetic-miss-receipt"]})
+                    await post(f"{API}/forget", {"event_ids": [RECEIPT_EVENT_ID]})
             if name == "note":
                 requests.clear()
                 async with _project_app(settings, token, client) as (rt, _, _, projects):
@@ -224,13 +233,13 @@ async def test_blind_five_history_and_recall_alternative(tmp_path, monkeypatch):
                         requests.copy(), result["data"]["memory_recall"]["episodes"],
                     )
                     assert [r["event_id"] for r in rows["linked_forget"][1]] == [
-                        "synthetic-miss-receipt"
+                        RECEIPT_EVENT_ID
                     ]
                     # DELETE uses this storage owner; linked-only Forget intentionally
                     # retains the episode (api_memory_routes.py:255–300).
-                    assert rt.memory.forget_episode(ROBOT, "synthetic-miss-receipt")
+                    assert rt.memory.forget_episode(ROBOT, RECEIPT_EVENT_ID)
                     assert not rt.memory.remember(
-                        ROBOT, "synthetic-miss-receipt", summary,
+                        ROBOT, RECEIPT_EVENT_ID, summary,
                         kind="experiment_note", source_robot=ROBOT, witnessed=True,
                     )
                 requests.clear()
