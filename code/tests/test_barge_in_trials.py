@@ -837,6 +837,19 @@ def test_mac_trials_score_cutoff_uncertainty_intent_echo_and_quiet_independently
     result = mac(rows)
     assert result["within_500_ms"] == 19 and result["understood"] == 18
     assert result["meets_mac_targets"] and "meets_a2" not in result
+
+    # Extra diagnostic metadata cannot substitute for the measured acoustic endpoint.
+    delayed = [dict(row) for row in rows]
+    delayed[2]["playback_ack_ms"] = delayed[2]["audible_stop_ms"] + 2000
+    assert mac(delayed) == result
+    delayed[2]["audible_stop_ms"] += 1
+    late = mac(delayed)
+    assert late["within_500_ms"] == 18 and late["understood"] == 18
+    assert not late["meets_mac_targets"]
+    del delayed[2]["audible_stop_ms"]
+    with pytest.raises(ValueError, match="last audible sound"):
+        mac(delayed)
+
     for idx, field, value in (
         (1, "uncertainty_ms", 301), (2, "new_intent_correct", False),
         (-2, "false_vad_starts", 1), (-2, "self_interruptions", 1),

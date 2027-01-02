@@ -2,6 +2,7 @@
 import json
 from contextlib import contextmanager
 from itertools import count
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -74,10 +75,8 @@ def test_guided_imu_setup_saves_measured_mount_without_arming():
     assert result["upright_accel"] == [0, 0, 16384]
     assert result["fresh_samples"] == 8
     assert result["rearm_required"] is True
-    assert port.writes == ["disarm"] + ["status"] * 8 + [
-        "calimureset", "calimu 0 0 16384", "calimubounds 789 12288 20480",
-        "calimucommit",
-    ]
+    fixture = Path(__file__).resolve().parents[1] / "firmware/body/tests/guided_imu_commands.inc"
+    assert port.writes == json.loads("[" + fixture.read_text(encoding="ascii") + "]")
 
 
 @pytest.mark.parametrize("fault", [

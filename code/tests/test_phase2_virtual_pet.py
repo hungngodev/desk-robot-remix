@@ -480,7 +480,16 @@ async def test_virtual_floor_priority_preserves_observations_and_directed_turns(
 # --- Step 2.4: Real end-to-end text turn, idempotency & pronoun scoping ---
 
 
-def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("question", "target"), [
+    ("What time is it?", None),
+    ("How many days are in a week?", None),
+    ("How many days are there in a week?", None),
+    ("How long does it take to boil an egg?", None),
+    ("Are they still there?", "red keys"),
+])
+def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(
+    tmp_path, monkeypatch, question, target,
+):
     headers = _set_tokens(monkeypatch)
     settings = _virtual_settings(tmp_path)
     app = create_app(settings)
@@ -554,15 +563,16 @@ def test_http_turn_end_to_end_idempotency_and_pronoun_scoping(tmp_path, monkeypa
         assert r2.json()["active_target"] == "red keys"
         assert r2.json()["tool_results"][0]["ok"] is True
 
-        # Unrelated topic does NOT inherit "red keys".
+        # Only a genuine follow-up should inherit the corrected subject.
         r3 = client.post(
             "/v1/pet/robot-01/turn",
             headers=headers,
-            json={"text": "What time is it?", "event_id": "evt_turn_3"},
+            json={"text": question, "event_id": "evt_turn_3"},
         )
         assert r3.status_code == 200
-        assert r3.json()["active_target"] is None
-        assert seen_targets == [None, "keys", "red keys", None]
+        assert (seen_targets, r3.json()["active_target"]) == (
+            [None, "keys", "red keys", target], target,
+        )
 
         # Outcomes table recorded one row per distinct event_id.
         outcomes = client.get("/v1/pet/robot-01/outcomes", headers=headers).json()["outcomes"]
@@ -1777,20 +1787,62 @@ def test_launch_terminates_only_session_started_processes(tmp_path, monkeypatch)
     assert already.terminated is False
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
+@pytest.mark.parametrize(("enabled", "revoke"), [
+    (False, None), (True, None), (True, False), (True, True),
+])
+async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled, revoke):
     rid = "robot-01"
-    settings = _virtual_settings(tmp_path)
+    settings = _virtual_settings(tmp_path, vision_model="mock-vlm" if revoke is not None else "")
     settings.camera_enabled = enabled
     settings.pet_autostart_enabled = False
-    rt = Runtime(settings, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    jpeg = _make_jpeg()
+    question = "Describe the synthetic webcam frame."
+    seen = []
+
+    async def answer(prompt, frames):
+        seen.append(prompt)
+        if prompt == question:
+            assert frames == [jpeg]
+            if revoke:
+                hub.set_camera_enabled(rid, False)
+            return "Synthetic webcam description."
+        assert len(frames) == 1 and frames[0] != jpeg
+        return "Fresh rendered desk description."
+
+    rt = Runtime(
+        settings, chat=SimulatedChat(), speaker=SimulatedSpeaker(),
+        scene=SimpleNamespace(answer=answer) if revoke is not None else None,
+    )
     try:
         hub = rt.virtual_media
         webcam = None
         if enabled:
             hub.set_source(rid, "webcam")
-            webcam = hub.ingest_frame(rid, _make_jpeg(), source="webcam")
+            webcam = hub.ingest_frame(rid, jpeg, source="webcam")
         turn_state = rt.pet.turn_states[rid]
+        if revoke is not None:
+            turn_state.on_human_speech_onset()
+            gen = turn_state.generation
+            before = InteractionTurn(rid, gen, "human", question, is_directed=True)
+            probe = ToolCall("webcam", "look", {"question": question}, gen)
+            observed, = await build_active_tool_registry(rt.pet, rid).execute_batch(
+                [probe], before, turn_state, endpoint_url=settings.model_endpoint_url,
+            )
+            assert seen == [question]
+            if revoke:
+                assert not observed.ok and observed.data == {}
+                assert observed.status == "canceled"
+                assert observed.error == "camera_consent_revoked_or_superseded"
+                assert not hub.status(rid)["camera_enabled"]
+                assert hub.latest_frame(rid) is None
+                webcam = None
+            else:
+                assert observed.ok and observed.status == "observed"
+                assert observed.data["source"] == "webcam"
+                assert observed.data["description"] == "Synthetic webcam description."
+                assert observed.data["source_epoch"] == webcam.source_epoch
+                assert not observed.data["can_locate_on_virtual_desk"]
+                assert hub.latest_frame(rid) is webcam
         turn_state.on_human_speech_onset()
         turn = InteractionTurn(
             rid, turn_state.generation, "human", "Check the game", is_directed=True,
@@ -1805,7 +1857,10 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
         assert result.data["source"] == "virtual_desk"
         assert result.data["can_locate_on_virtual_desk"]
         assert hub.latest_frame(rid) is webcam
-        assert hub.status(rid)["latest_frame_source"] == ("webcam" if enabled else None)
+        assert hub.status(rid)["latest_frame_source"] == ("webcam" if webcam is not None else None)
+        if revoke is not None:
+            assert len(seen) == 2
+            assert result.data["description"] == "Fresh rendered desk description."
         if webcam is not None:
             assert not hub.can_locate_on_virtual_desk(rid, webcam)
         hub.set_camera_enabled(rid, False)
@@ -1813,3 +1868,155 @@ async def test_desk_look_does_not_consume_or_replace_webcam(tmp_path, enabled):
             hub.ingest_frame(rid, _make_jpeg(), source="webcam")
     finally:
         await rt.close()
+
+
+@pytest.mark.parametrize("switch", ["camera_enabled", "mic_enabled"])
+async def test_desk_during_pending_webcam_look(tmp_path, monkeypatch, switch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    jpeg = _make_jpeg()
+    rid = "robot-01"
+
+    async def answer(prompt, frames):
+        if frames == [jpeg]:
+            entered.set()
+            await release.wait()
+            return "Webcam demonstration."
+        return "Virtual scene."
+
+    async with _open_input_permissions(tmp_path, monkeypatch, True, True) as (rt, client, op):
+        headers = await _permission_ui_headers(client)
+        monkeypatch.setattr(rt.pet.settings, "vision_model", "mock-vlm")
+        monkeypatch.setattr(rt.pet, "scene", SimpleNamespace(answer=answer))
+        hub = rt.virtual_media
+        hub.set_source(rid, "webcam")
+        frame = hub.ingest_frame(rid, jpeg, source="webcam")
+        state = rt.pet.turn_states[rid]
+        state.on_human_speech_onset()
+        gen = state.generation
+        turn = InteractionTurn(rid, gen, "human", "Compare both views.", is_directed=True)
+
+        async def look(view):
+            call = ToolCall(view, "look", {"view": view, "focus": "red keys"}, gen)
+            result, = await build_active_tool_registry(rt.pet, rid).execute_batch(
+                [call], turn, state, endpoint_url=rt.pet.settings.model_endpoint_url,
+            )
+            return result
+
+        pending = asyncio.create_task(look("selected"))
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                response = await client.post(
+                    _PERMISSION_UI + "/permissions", headers=headers, json={switch: False},
+                )
+                assert response.status_code == 200
+                media = (await _current_input_state(client, op))["media"]
+                assert media[switch] is False
+                desk = await look("virtual_desk")
+                assert desk.ok and desk.data["source"] == "virtual_desk"
+                assert desk.data["captured"] and desk.data["can_locate_on_virtual_desk"]
+                assert media["source_epoch"] == frame.source_epoch + int(switch == "camera_enabled")
+                assert desk.data["source_epoch"] == media["source_epoch"]
+                assert not pending.done() and state.generation == gen
+                release.set()
+                result = await pending
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        if switch == "camera_enabled":
+            assert media["mic_enabled"] and hub.latest_frame(rid) is None
+            assert result.status == "canceled" and result.data == {}
+            assert result.error == "camera_consent_revoked_or_superseded"
+        else:
+            assert media["camera_enabled"] and hub.latest_frame(rid) is frame
+            assert result.ok and result.data["source"] == "webcam"
+            assert result.data["description"] == "Webcam demonstration."
+
+
+@pytest.mark.parametrize("same_tile", [False, True], ids=["moved", "same"])
+async def test_new_visual_reminder_after_region_repeats(tmp_path, same_tile):
+    import time
+
+    from desk_robot.multimodal import CameraFrameHub
+    from test_phase1_brain_reconciliation import _make_pet
+
+    def frame(box=None):
+        image = Image.new("RGB", (128, 96), "white")
+        if box:
+            image.paste((100, 0, 0), box)
+        out = BytesIO()
+        image.save(out, "JPEG", quality=94)
+        return out.getvalue()
+
+    blank = frame()
+    left, right = frame((6, 6, 26, 26)), frame((102, 70, 122, 90))
+    rid = "robot-01"
+    ready, resume = asyncio.Event(), asyncio.Event()
+    compared = []
+
+    async def wait_frame(robot, after, *, timeout_s):
+        ready.set()
+        await resume.wait()
+        resume.clear()
+
+    async def compare(before, after):
+        # Only the third transition has an eligible synthetic discovery.
+        compared.append(after)
+        if len(compared) == 3:
+            return vision.SceneChange(
+                "key", "The red keys are on the desk.", .97,
+                sighting="discovery", subject="red keys",
+            )
+        return None
+
+    async def silent(context, available_tools, *, turn_generation=0):
+        return BrainDecision(action="silence", turn_generation=turn_generation)
+
+    _, memory, heads, speaker, _, pet = _make_pet(tmp_path, chat=SimpleNamespace(decide=silent))
+    hub = CameraFrameHub(list(heads))
+    pet.scene = SimpleNamespace(compare=compare)
+    pet.multimodal = SimpleNamespace(
+        hub=hub, stream_owns_camera=lambda robot: True, wait_for_proactive_frame=wait_frame,
+    )
+    state = pet.states[rid]
+
+    async def batch(*frames):
+        ready.clear()
+        for jpeg in frames:
+            stamp = time.monotonic()
+            frame_sent = hub.offer(rid, jpeg, stamp, source="proactive")
+        resume.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        assert state.last_error is None and state.last_scene_frame_at == stamp
+        return frame_sent.jpeg
+
+    state.enabled = True
+    hub.begin_pet_observation(rid, time.monotonic())
+    observer = asyncio.create_task(pet._observe(rid, state.generation))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        first = await batch(blank, left, left)
+        empty = await batch(blank, blank)
+        assert compared == [first, empty] and not speaker.spoken
+        item = memory.create_standing_intent(rid, "virtual", "red keys", "Pack the spare fob.")
+        returned = left if same_tile else right
+        latest = await batch(returned, returned)
+        assert (latest == first) is same_tile
+        tasks = list(pet._owned_task_meta)
+        if pet._speech_task is not None:
+            tasks.append(pet._speech_task)
+        if tasks:
+            await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        end = memory.get_standing_intent(item.id)
+        assert len(compared) == 3, (
+            len(compared), state.gate.last_is_recurring_nuisance, state.events, end.state,
+        )
+        assert compared[-1] == latest and state.events == 1
+        assert end.state == "delivered" and end.delivery_count == 1
+        assert speaker.spoken == [(rid, item.message)]
+    finally:
+        observer.cancel()
+        await asyncio.gather(observer, return_exceptions=True)
+        await pet.close()

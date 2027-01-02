@@ -555,7 +555,7 @@ async def test_recall_distinguishes_fictional_story_and_wrong_robot(tmp_path):
 
 
 @pytest.mark.parametrize("case", [
-    "implicit", "comparison", "explicit", "exact", "invalid_query", "invalid_op",
+    "implicit", "null", "comparison", "explicit", "exact", "invalid_query", "invalid_op",
     "invalid_scope", "revoke_during_read",
 ])
 async def test_directed_recall_search_inherits_corrected_target(tmp_path, case):
@@ -580,6 +580,7 @@ async def test_directed_recall_search_inherits_corrected_target(tmp_path, case):
     red_query = {**search, "query": "red pouch"}
     calls = {
         "implicit": [{}],
+        "null": [{"query": None}],
         "comparison": [red_query, search],
         "explicit": [red_query],
         "exact": [{"op": "read", "event_ids": ["blue_location"]}],

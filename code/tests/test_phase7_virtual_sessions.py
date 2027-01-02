@@ -297,6 +297,111 @@ async def test_s01_bootstrap_restart_single_pet_and_motion_off(tmp_path, monkeyp
         assert list(rt2.coordinator.heads.keys()) == ["robot-01"]
 
 
+async def test_s01_motion_resets_when_missing_services_recover(
+    tmp_path, monkeypatch, mock_http_network,
+):
+    from desk_robot.config import load_settings
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    rid = "robot-01"
+    api, ui = f"/v1/pet/{rid}", f"/ui/api/pet/{rid}"
+    character = "Curious about paper puzzles."
+
+    async def boot(event):
+        online = event == "recovered"
+        settings = load_settings(
+            ROOT / "code/config/virtual-pet.toml",
+            overrides={
+                "memory_dir": tmp_path / "memory", "trials_file": tmp_path / "trials.csv",
+                "pet_autostart_enabled": False,
+            },
+        )
+        speaker = SimulatedSpeaker(confirm_playback=True)
+        calls = []
+
+        def model(request):
+            assert request.url.host == "127.0.0.1" and request.url.port == 11434
+            calls.append((request.method, request.url.path))
+            if request.url.path == "/api/status":
+                assert request.method == "GET" and not request.content
+                return httpx.Response(200, json={"cloud": {"disabled": True}})
+            if request.url.path == "/api/tags":
+                name = settings.model_name if online else "other-model"
+                return httpx.Response(200, json={"models": [{"name": name}]})
+            body = json.loads(request.content)
+            assert body["model"] == settings.model_name == "qwen3:8b"
+            prompt, = (m["content"] for m in body["messages"] if m["role"] == "system")
+            if event == "initial":
+                assert "Mèo" not in prompt and "concise answers" not in prompt
+            else:
+                assert "Mèo" in prompt and character in prompt and "concise answers" in prompt
+                assert json.loads(body["messages"][1]["content"])["robot_id"] == rid
+            if not online:
+                return httpx.Response(404, json={"error": "Selected model missing"})
+            reply = {"action": "speak", "text": "Back online."}
+            return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+        async with mock_http_network(model):
+            rt = await Runtime.create(settings, speaker=speaker)
+            assert isinstance(rt.conversation.chat, OllamaChat)
+            assert rt.conversation.chat.client is rt.client
+            async with _open_app(create_app(settings, runtime=rt)) as (_, client):
+                page = (await client.get("/ui")).raise_for_status()
+                csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+                state = (await client.get(ui + "/state")).raise_for_status().json()
+                assert not state["motion_enabled"] and not settings.robot(rid).motion_enabled
+                route = f"/v1/robots/{rid}/aux"
+                if online:
+                    healthy = (await client.get(route, headers=auth)).raise_for_status().json()
+                    assert healthy["climate"]["valid"] is True
+                monkeypatch.setattr(rt.coordinator.heads[rid], "aux_status", None)
+                missing = (await client.get(route, headers=auth)).raise_for_status().json()
+                assert missing["available"] is False
+                assert await rt.conversation.chat.local_model_available() is online
+                turn = await client.post(api + "/turn", headers=auth, json={
+                    "event_id": event, "text": "Hello!",
+                })
+                assert calls == [
+                    ("GET", "/api/tags"), ("GET", "/api/status"), ("POST", "/api/chat"),
+                ]
+                if online:
+                    assert turn.raise_for_status().json()["text"] == "Back online."
+                    assert speaker.spoken == [(rid, "Back online.")]
+                    receipt = speaker.last_playback_receipt_for(rid)
+                    assert receipt.status == "completed" and receipt.confirmed
+                else:
+                    assert turn.status_code == 503 and not speaker.spoken
+                    assert speaker.last_playback_receipt_for(rid) is None
+                    assert turn.json() == {"detail": "Model backend unavailable"}
+                if event == "initial":
+                    saved = await client.post(api + "/behavior", headers=auth, json={
+                        "expected_revision": 0, "name": "Mèo", "character": character,
+                        "preferences": ["concise answers"],
+                    })
+                    saved.raise_for_status()
+                    grant = await client.post(ui + "/permissions", headers=csrf,
+                                              json={"motion_enabled": True})
+                    assert grant.raise_for_status().json()["motion_enabled"]
+                    assert settings.robot(rid).motion_enabled
+                profile = (await client.get(api + "/profile", headers=auth)).raise_for_status()
+                stored = profile.json()
+                assert stored["robot_id"] == rid and stored["character"] == character
+                assert stored["preferences"] == ["concise answers"]
+                pets = (await client.get("/v1/pets", headers=auth)).raise_for_status()
+                pet, = pets.json()["pets"]
+                assert (pet["name"], pet["revision"], pet["preferences_count"]) == ("Mèo", 1, 1)
+                assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+                world = rt.coordinator.heads[rid].world
+                assert not world.armed and not any(world.motor)
+            assert rt.client.is_closed
+
+    await boot("initial")
+    await boot("still-offline")
+    await boot("recovered")
+
+
 # --- S02: Conversation barge-in correction & stale lookup discard ---
 
 
@@ -1697,6 +1802,71 @@ async def test_s12_dock_verification_and_stopped_observation(tmp_path, monkeypat
 # --- S13: Optional sensor fault isolation & reconnect recovery ---
 
 
+async def test_optional_climate_zero_is_not_an_unavailable_reading(tmp_path, monkeypatch):
+    token, _ = _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    receipts = []
+
+    def model(request):
+        context = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if not context.get("tool_results"):
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "climate",
+                "function": {"name": "inspect", "arguments": {"target": "aux_status"}},
+            }]}})
+        receipt, = context["tool_results"]
+        receipts.append(receipt)
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(
+            settings, chat=OllamaChat(settings, local), speaker=SimulatedSpeaker(),
+        )
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            await client.get("/ui")
+            head = rt.coordinator.heads["robot-01"]
+            read = head.aux_status
+            headers = {"Authorization": f"Bearer {token}"}
+
+            async def sample():
+                packet = await read()
+                climate = packet["climate"]
+                climate["temp_centi"] = 0
+                if case == "no-clock":
+                    del climate["age_ms"]
+                if case == "stale":
+                    climate.update(valid=False, age_ms=1000)
+                return packet
+
+            for case in ("zero", "no-clock", "stale", "absent", "recovered"):
+                monkeypatch.setattr(head, "aux_status", None if case == "absent" else sample)
+                raw = await client.get("/v1/robots/robot-01/aux", headers=headers)
+                assert raw.status_code == 200
+                state = await client.get("/ui/api/pet/robot-01/state")
+                assert state.status_code == 200 and not state.json()["motion_enabled"]
+                response = await client.post("/v1/pet/robot-01/turn", headers=headers, json={
+                    "event_id": case, "text": "What is the temperature?",
+                })
+                assert response.status_code == 200
+                receipt, = response.json()["tool_results"]
+                seen = receipts.pop()
+                assert not receipts and seen["name"] == receipt["name"] == "inspect"
+                assert seen["ok"] == receipt["ok"] and seen["data"] == receipt["data"]
+                if case == "absent":
+                    assert raw.json()["available"] is False
+                    assert not receipt["ok"] and not receipt["data"]
+                    continue
+                assert raw.json()["climate"]["temp_centi"] == 0
+                assert receipt["ok"]
+                values = receipt["data"]["data"]
+                assert "proximity" in values
+                if case in ("zero", "recovered"):
+                    assert values["sht41"] == {"temp_centi": 0, "rh_centi": 4400}
+                else:
+                    assert "sht41" not in values
+
+
 async def test_s13_optional_input_fault_isolation_and_reconnect():
     world = VirtualDeskWorld()
     head = VirtualDeskHead("robot-01", world)
@@ -1833,6 +2003,37 @@ async def test_s15_recovery_repeatability_and_verify_system_contract(tmp_path):
             "test_phase[1-7]_*.py"
         ))
     assert len(verify_system.steps("all", tmp_path)) == 20
+
+
+async def test_s15_visual_reminder_survives_selected_model_outage(tmp_path):
+    settings, store, _, speaker, conversation, pet = _make_pet(tmp_path)
+    rid = "robot-01"
+    reminder = store.create_standing_intent(rid, "virtual", "red keys", "Pack the keys.")
+    online = False
+
+    def catalog(request):
+        if not online:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"models": [{"name": settings.model_name}]})
+
+    async def sighting():
+        return await match_stored_standing_cue(pet, rid, "red keys", cue_source="virtual")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(catalog)) as client:
+        conversation.chat = OllamaChat(settings, client)
+        try:
+            assert not await conversation.chat.local_model_available()
+            first = await sighting()
+            pending = store.get_standing_intent(reminder.id)
+            offline_speech = list(speaker.spoken)
+            online = True
+            assert await conversation.chat.local_model_available()
+            second = await sighting()
+            assert (first, pending.state, offline_speech) == ([], "armed", [])
+            assert second == [reminder.id] and speaker.spoken == [(rid, reminder.message)]
+            assert store.get_standing_intent(reminder.id).delivery_count == 1
+        finally:
+            await pet.close()
 
 
 @pytest.mark.parametrize("failure", ["transport", "http", "malformed"])
@@ -2089,7 +2290,7 @@ async def test_ui_stop_or_timed_quiet_retires_a_directed_reply(
 
 
 @pytest.mark.parametrize(
-    "stage", ["fresh", "before_take", "after_take", "camera_off", "source_epoch"],
+    "stage", ["fresh", "before_take", "after_take", "camera_off", "source_epoch", "regrant"],
 )
 async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeypatch, stage):
     from desk_robot import pet as pet_module
@@ -2116,7 +2317,10 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
     trace = []
     sentence = "Blue keys are visible."
 
-    def model(request):
+    answered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def model(request):
         payload = json.loads(request.content)
         if request.url.path == "/api/chat":
             messages = payload["messages"]
@@ -2129,6 +2333,9 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             assert messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "look"
             assert "blue key" in messages[-1]["content"]
             assert messages[-2]["tool_calls"][0]["function"]["arguments"]["focus"] == "blue keys"
+            if stage == "regrant":
+                answered.set()
+                await release.wait()
             return httpx.Response(200, json={"message": {"content": json.dumps({
                 "action": "speak", "text": sentence, "active_target": "blue keys",
             })}})
@@ -2162,6 +2369,30 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
         request = {"text": "What do you see near the blue keys?", "event_id": "keys-in-view"}
         origin = asyncio.create_task(post("/turn", request))
         try:
+            if stage == "regrant":
+                await asyncio.wait_for(answered.wait(), 2)
+                epoch = (await state())["media"]["source_epoch"]
+                for enabled in (False, True):
+                    response = await post("/permissions", {"camera_enabled": enabled})
+                    assert response.status_code == 200
+                    media = (await state())["media"]
+                    assert media["camera_available"] is enabled
+                assert media["source_epoch"] > epoch
+                release.set()
+                reply = await asyncio.wait_for(origin, 2)
+                retry = await asyncio.wait_for(post("/turn", request), 2)
+                for response in (reply, retry):
+                    assert response.status_code == 200
+                    body = response.json()
+                    assert body["action"] == "silence" and not body["text"]
+                    assert not body["tool_results"]
+                assert trace == ["look", "answer"]
+                assert speaker.playback_key(rid) is None
+                assert not any(
+                    m["role"] == "assistant" and m["content"] == sentence
+                    for m in rt.conversation.histories.get(rid, ())
+                )
+                return
             await asyncio.wait_for(synth_ready.wait(), 2)
             prior = await state()
             key = speaker.playback_key(rid)
@@ -2221,6 +2452,7 @@ async def test_ui_direct_look_expires_only_before_clip_handoff(tmp_path, monkeyp
             assert not retry.json()["text"] and not retry.json()["tool_results"]
             assert trace == ["look", "answer", "synthesis"]
         finally:
+            release.set()
             if not origin.done():
                 origin.cancel()
             await asyncio.gather(origin, return_exceptions=True)
@@ -2330,6 +2562,7 @@ async def test_visible_objects_come_from_the_interactive_desks_camera(tmp_path, 
 
 @pytest.mark.parametrize("case", [
     "implicit", "comparative", "explicit_question", "corrected_question", "ambiguous_question",
+    "singular_question", "reverse", "reverse_explicit",
 ])
 async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch, case):
     _set_env_tokens(monkeypatch)
@@ -2337,13 +2570,23 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
     settings.vision_model = "test-local-vision"
     speaker = SimulatedSpeaker(confirm_playback=True)
     explicit_question = "Do you see the red keys by the keyboard?"
-    corrected_question = "Do you see the blue keys?"
+    corrected_question = (
+        "Do you see the blue key?" if case == "singular_question" else "Do you see the blue keys?"
+    )
     ambiguous_question = "Can you see both the blue keys and the red keys?"
+    previous, corrected = "red keys", "blue keys"
+    explicit_focus = case == "reverse_explicit"
+    if case in {"reverse", "reverse_explicit"}:
+        previous, corrected = "red keys beside blue keys", "blue keys beside red keys"
+        corrected_question = "Do you see the blue keys beside the red keys?"
+        case = "corrected_question"
+    if case == "singular_question":
+        case = "corrected_question"
     prompt = {
         "implicit": "Not the red keys, the blue ones. Do you see them?",
         "comparative": "Check the red keys first, then the blue ones instead.",
         "explicit_question": "I'm interested in the blue keys, but first check the red keys.",
-        "corrected_question": "I meant the blue keys instead of the red keys.",
+        "corrected_question": f"I meant the {corrected} instead of the {previous}.",
         "ambiguous_question": "I want the blue keys. Can you see both sets of keys?",
     }[case]
     contexts: list[dict] = []
@@ -2363,10 +2606,10 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
     def model(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         context = json.loads(body["messages"][-1]["content"])
-        if context["text"] == "Let's talk about the red keys.":
+        if context["text"] == f"Let's talk about the {previous}.":
             decision = {
                 "action": "speak", "text": "Red keys, got it.",
-                "active_target": "red keys", "tool_calls": [],
+                "active_target": previous, "tool_calls": [],
             }
         else:
             assert context["text"] == prompt
@@ -2380,11 +2623,13 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
                     "corrected_question": {"question": corrected_question},
                     "ambiguous_question": {"question": ambiguous_question},
                 }[case]
+                if explicit_focus:
+                    args["focus"] = corrected
                 calls = [{"name": "look", "arguments": args}]
                 if case == "explicit_question":
                     calls.append({"name": "approach", "arguments": {"target": "desk lamp"}})
                 decision = {
-                    "action": "tool", "text": "", "active_target": "blue keys",
+                    "action": "tool", "text": "", "active_target": corrected,
                     "tool_calls": calls,
                 }
             elif case == "comparative" and len(reads) == 1:
@@ -2418,9 +2663,9 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert reset.status_code == 200
             prior = await client.post(
                 path + "/turn", headers=headers,
-                json={"event_id": "discuss_keys", "text": "Let's talk about the red keys."},
+                json={"event_id": "discuss_keys", "text": f"Let's talk about the {previous}."},
             )
-            assert prior.status_code == 200 and prior.json()["active_target"] == "red keys"
+            assert prior.status_code == 200 and prior.json()["active_target"] == previous
             response = await client.post(
                 path + "/turn", headers=headers, json={"event_id": "correct_keys", "text": prompt},
             )
@@ -2432,6 +2677,7 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
                 expected.insert(0, ("red keys", False))
             elif case == "corrected_question":
                 assert questions == [corrected_question]
+                assert reads[0]["captured"] and reads[0].get("visible_matches") == ["blue key"]
             elif case == "ambiguous_question":
                 assert questions == [ambiguous_question]
                 expected = [(None, None)]
@@ -2446,12 +2692,12 @@ async def test_ui_look_uses_corrected_target_in_same_turn(tmp_path, monkeypatch,
             assert observed == expected, observed
             assert all(read["source"] == "virtual_desk" for read in reads)
             targets = [c["active_target"] for c in contexts]
-            assert targets == ["red keys"] + ["blue keys"] * len(reads)
+            assert targets == [previous] + [corrected] * len(reads)
             assert result["turn_generation"] == prior.json()["turn_generation"] + 1
             assert result["text"] == speaker.spoken[-1][1] == reads[-1]["description"]
-            assert result["active_target"] == "blue keys"
+            assert result["active_target"] == corrected
             state = (await client.get(path + "/state")).json()
-            assert state["active_target"] == "blue keys" and state["motion_enabled"] is False
+            assert state["active_target"] == corrected and state["motion_enabled"] is False
 
 
 @pytest.mark.parametrize("stage", [
@@ -2600,6 +2846,90 @@ async def test_queued_approach_keeps_look_authority_across_own_motion(tmp_path, 
         await rt.close()
 
 
+@pytest.mark.parametrize("source", ["virtual_desk", "webcam"])
+@pytest.mark.parametrize("stage", ["inflight", "installed", "ordinary-hide"])
+async def test_reset_retires_decoded_onboard_frame(tmp_path, monkeypatch, source, stage):
+    from desk_robot import pet_camera
+
+    _set_env_tokens(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    monkeypatch.delenv(cfg.speech_bridge_token_env, raising=False)
+    async with _open_app(create_app(cfg)) as (rt, client):
+        rid = cfg.robots[0].id
+        media, head, state = rt.virtual_media, rt.coordinator.heads[rid], rt.pet.states[rid]
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        media.set_camera_enabled(rid, True)
+        media.set_source(rid, source)
+        head._clock = None
+        if source == "webcam":
+            webcam = media.ingest_frame(rid, await head.snapshot(), source="webcam")
+        revision = media.desk_view_revision(rid)
+        generation = state.generation
+        entered, release = Event(), Event()
+        reduce_frame = state.gate._reduced
+        decoded = []
+
+        def hold(jpeg):
+            gray = reduce_frame(jpeg)
+            decoded.append(gray)
+            entered.set()
+            assert release.wait(5)
+            return gray
+
+        async def end_cycle(_):
+            state.enabled = False
+
+        monkeypatch.setattr(pet_camera, "asyncio", SimpleNamespace(
+            sleep=end_cycle, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
+        ))
+        observe = state.gate.observe_reduced
+        baselines = []
+
+        def accept(jpeg, gray):
+            baselines.append(state.gate._pixel_baseline)
+            return observe(jpeg, gray)
+
+        accepted = Mock(side_effect=accept)
+        monkeypatch.setattr(state.gate, "observe_reduced", accepted)
+        monkeypatch.setattr(state.gate, "_reduced", hold)
+        if stage != "inflight":
+            release.set()
+        state.enabled = True
+        task = asyncio.create_task(rt.pet._observe(rid, generation))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            if stage != "inflight":
+                await asyncio.wait_for(task, 3)
+                assert state.last_error is None and baselines == [None]
+                assert state.gate._pixel_baseline == decoded[0]
+            action = {"action": "reset", "scene": "red_tape_blue_keys"}
+            if stage == "ordinary-hide":
+                action = {"action": "set_occluded", "name": "red keys", "occluded": True}
+            response = await client.post(
+                f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=action,
+            )
+            assert response.raise_for_status().json()["pet_generation"] == generation
+            assert media.desk_view_revision(rid) > revision and rt.pet.heads[rid] is head
+            if source == "webcam":
+                assert media.latest_frame(rid) is webcam and media.current_frame(rid, webcam)
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 3)
+        assert state.last_error is None and len(decoded) == 1
+        fresh = await head.snapshot()
+        assert decoded[0] != reduce_frame(fresh)
+        assert accepted.call_count == int(stage != "inflight"), (source, state.stale_camera_events)
+        accepted.reset_mock()
+        state.enabled = True
+        await asyncio.wait_for(rt.pet._observe(rid, generation), 3)
+        assert state.last_error is None and accepted.call_count == 1
+        assert accepted.call_args.args[1] == reduce_frame(fresh)
+        expected = decoded[0] if stage == "ordinary-hide" else None
+        assert (baselines[-1] is None) == (expected is None), (stage, source)
+        assert baselines[-1] == expected
+
+
 async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision(
     tmp_path, monkeypatch,
 ):
@@ -2628,20 +2958,26 @@ async def test_camera_switch_retires_old_observations_but_keeps_simulated_vision
         async def finish_cycle(_):
             state.enabled = False
 
+        admitted = Mock(wraps=state.gate.observe_reduced)
+        monkeypatch.setattr(state.gate, "observe_reduced", admitted)
         monkeypatch.setattr(head, "snapshot", capture)
         monkeypatch.setattr(pet_camera, "asyncio", SimpleNamespace(
-            sleep=finish_cycle, CancelledError=asyncio.CancelledError,
+            sleep=finish_cycle, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
         ))
         for source in ("none", "webcam", "virtual_desk"):
             media.set_source(rid, source)
             state.enabled = True
             await pet._observe(rid, state.generation)
+            assert state.last_error is None
+            assert admitted.call_count == len(observed)
         assert observed == ["webcam", "virtual_desk"]
         assert not pet._camera_generation_current(rid, old)
         prior = pet._sync_visual_generation(rid)
         media.set_camera_enabled(rid, False)
         state.enabled = True
         await pet._observe(rid, state.generation)
+        assert state.last_error is None
+        assert admitted.call_count == 3
         assert observed == ["webcam", "virtual_desk", "virtual_desk"]
         assert not pet._camera_generation_current(rid, prior)
         assert media.latest_frame(rid) is None
@@ -2676,3 +3012,260 @@ async def test_change_virtual_body_retires_pose_turn_audio_and_motion(tmp_path, 
         assert rt.virtual_media.status(rid)["mic_epoch"] > old_mic
         assert not rt.pet._camera_generation_current(rid, old_epoch)
         assert rt.memory.get_project(rid, project.id) is not None
+
+
+@pytest.mark.parametrize("change", ["reset", "swap_body"])
+async def test_fresh_fuel_after_desk_change(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    rt = Runtime(cfg, chat=SimulatedChat(), speaker=SimulatedSpeaker())
+    rid = cfg.robots[0].id
+    async with _open_app(create_app(cfg, runtime=rt)) as (_, client):
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+
+        async def sample(elapsed_ms):
+            head = rt.coordinator.heads[rid]
+            head._clock = None
+            head.world.step(elapsed_ms)
+            response = await client.get(
+                f"/v1/robots/{rid}/aux", headers={"Authorization": f"Bearer {token}"},
+            )
+            raw = response.raise_for_status().json()
+            power = raw["power"]
+            assert power["fuel_valid"] and power["fuel_age_ms"] < 500
+            return raw["force"]["boot_id"], power["fuel_seq"]
+
+        before = await sample(1000)
+        assert before[1] >= 5
+        initial = await rt.pet._proactive_tool_receipt(rid, "aux_status")
+        assert "fuel_gauge" in initial["data"]
+        response = await client.post(
+            f"/ui/api/pet/{rid}/desk/action", headers=csrf, json={"action": change},
+        )
+        response.raise_for_status()
+        # Allow a new conversion even if a scene-only reset keeps the clock.
+        after = await sample(250)
+        assert (before[0] == after[0]) == (change == "reset")
+        fresh = await rt.pet._proactive_tool_receipt(rid, "aux_status")
+        assert "fuel_gauge" in fresh["data"], (before, after, sorted(fresh["data"]))
+
+
+@pytest.mark.parametrize("change", ["undock", "reset"])
+async def test_three_new_clear_samples_after_desk_change(tmp_path, monkeypatch, change):
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    cfg = _make_settings(tmp_path)
+    cfg.pet_autostart_enabled = False
+    rid = cfg.robots[0].id
+    auth = {"Authorization": f"Bearer {token}"}
+    async with _open_app(create_app(cfg)) as (rt, client):
+        csrf = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+        head = rt.coordinator.heads[rid]
+        head._clock = None
+        state = rt.pet.states[rid]
+        generation = state.generation
+
+        async def action(**payload):
+            response = await client.post(
+                f"/ui/api/pet/{rid}/desk/action", headers=csrf, json=payload,
+            )
+            response.raise_for_status()
+
+        async def observe(ms):
+            assert state.enabled and state.generation == generation and rt.pet.heads[rid] is head
+            head.world.step(ms)
+            sample = await head.aux_status()
+            assert sample["dock"]["valid"] and sample["dock"]["age_ms"] < 500
+            await rt.pet._observe_aux(rid, generation, sample, source_head=head)
+            status = (await client.get(f"/v1/pet/{rid}", headers=auth)).raise_for_status().json()
+            assert not status["charging_verified"] and not cfg.robot(rid).motion_enabled
+            return sample, status
+
+        # Drive the production observer directly, without a concurrent polling loop.
+        state.enabled = True
+        try:
+            await action(
+                action="set_dock_state", seated=True, contact=True, charging_current_ma=450,
+            )
+            seated, initial = await observe(10_000)
+            assert seated["dock"]["seq"] > 31
+            assert initial["dock_seated"] and initial["dock_motion_inhibited"]
+            assert rt.coordinator.dock_inhibited(rid)
+            if change == "reset":
+                await action(action="reset")
+            else:
+                await action(
+                    action="set_dock_state", seated=False, contact=False, charging_current_ma=0,
+                )
+
+            readings = []
+            for _ in range(3):
+                packet, view = await observe(1000)
+                assert packet["force"]["boot_id"] == seated["force"]["boot_id"]
+                pins = ("left_seated", "right_seated", "input_good", "charge_indicated")
+                assert not any(packet["dock"][p] for p in pins)
+                readings.append((
+                    packet["dock"]["seq"], view["dock_seated"], view["dock_motion_inhibited"],
+                ))
+            trace = seated["dock"]["seq"], readings
+            assert [r[2] for r in readings] == [True, True, False], trace
+            assert all(r[1] is False for r in readings) and not rt.coordinator.dock_inhibited(rid)
+        finally:
+            state.enabled = False
+
+
+@pytest.mark.parametrize("red_visible", [True, False], ids=["red-present", "blue-instead"])
+async def test_same_query_tracks_selected_pixels(tmp_path, monkeypatch, red_visible):
+    from PIL import Image
+
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    settings.vision_model = ""
+    speaker = SimulatedSpeaker(confirm_playback=True)
+    question, focus = "Can you see the red keys?", "red keys"
+    yes, no = "I see a red key.", "I do not see a matching red key."
+    roles, selected = [], []
+
+    def model(request):
+        messages = json.loads(request.content)["messages"]
+        tail = messages[-1]
+        roles.append(tail["role"])
+        if tail["role"] == "user":
+            assert json.loads(tail["content"])["text"] == question
+            return httpx.Response(200, json={"message": {"content": "", "tool_calls": [{
+                "id": "same-look", "function": {"name": "look", "arguments": {"focus": focus}},
+            }]}})
+        assert tail["role"] == "tool" and tail["tool_name"] == "look"
+        assert messages[-2]["tool_calls"][0]["function"]["arguments"]["focus"] == focus
+        # Respond from the projected receipt, not the fixture's target identity.
+        if tail["content"].startswith("red key."):
+            text = yes
+        else:
+            assert tail["content"].startswith("No matching items in view.")
+            text = no
+        return httpx.Response(200, json={"message": {"content": json.dumps({
+            "action": "speak", "text": text,
+        })}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as local:
+        runtime = await Runtime.create(settings, chat=OllamaChat(settings, local), speaker=speaker)
+        async with _open_app(create_app(settings, runtime=runtime)) as (rt, client):
+            rid = "robot-01"
+            hdr = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui((await client.get("/ui")).text)}
+            path = f"/ui/api/pet/{rid}"
+            reset = await client.post(
+                path + "/desk/action", headers=hdr, json={"action": "reset", "scene": "default"},
+            )
+            reset.raise_for_status()
+            world = rt.coordinator.heads[rid].world
+            world.move_object("blue keys", 520, 300)
+            world.set_occluded("blue keys" if red_visible else "red keys", True)
+            jpeg = world.render_pet_camera()
+            with Image.open(BytesIO(jpeg)) as im:
+                r, g, b = im.convert("RGB").getpixel((160, 119))
+            assert (r - max(g, b) if red_visible else b - max(r, g)) > 100
+            detect = rt.coordinator.vision.detect
+
+            async def observe(pixels, label):
+                selected.append((pixels, label))
+                return await detect(pixels, label)
+
+            monkeypatch.setattr(rt.coordinator.vision, "detect", observe)
+            response = (await client.post(path + "/turn", headers=hdr, json={
+                "event_id": "same-query", "text": question,
+            })).raise_for_status().json()
+            assert roles == ["user", "tool"]
+            assert len(selected) == 1 and selected[0][1] == focus
+            assert selected[0][0] == jpeg
+            row, = [item for item in response["tool_results"] if item["name"] == "look"]
+            data = row["data"]
+            assert row["ok"] and data["source"] == "virtual_desk" and data["captured"]
+            assert data["detected"] is red_visible
+            assert data["visible_matches"] == (["red key"] if red_visible else [])
+            if not red_visible:
+                assert "blue key" in data["scene_labels"]
+                assert "reason" not in data and not data["boxes"]
+            assert response["text"] == speaker.spoken[-1][1] == (yes if red_visible else no)
+
+
+@pytest.mark.parametrize("case", ["desk", "webcam", "proposal"])
+async def test_identical_pixels_do_not_transfer_project_authority(tmp_path, monkeypatch, case):
+    import base64
+
+    from test_project_brain_tool_outcome import _native_project_calls, _project_app
+    from test_project_week import _activity_prompt, _look_call, _measure_activity, _say, _set_scene
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.vision_model = "fixture-vision"
+    rid = "robot-01"
+    api = f"/ui/api/pet/{rid}"
+    desk = case == "desk"
+    caption = "A blue key is visible."
+    images = []
+
+    def model(request):
+        body = json.loads(request.content)
+        if body["model"] == settings.vision_model:
+            encoded, = body["messages"][0]["images"]
+            images.append(base64.b64decode(encoded, validate=True))
+            return _say(json.dumps({
+                "answer": caption, "visually_supported": True, "confidence": 0.9,
+            }))
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            call = _look_call()
+            call["function"]["arguments"] = {
+                "view": "virtual_desk" if desk else "selected", "focus": "blue key",
+            }
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if rows[-1]["name"] == "look":
+            project, = context["active_projects"]
+            edit = {"op": "update_project", "project_id": project["id"]}
+            if case == "proposal":
+                edit["summary"] = rows[-1]["data"]["description"]
+            else:
+                edit["look_call_id"] = rows[-1]["call_id"]
+            return _native_project_calls([edit])
+        return _say('{"action":"silence"}')
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(model), trust_env=False) as provider,
+        _project_app(settings, token, provider) as (rt, post, _, _),
+    ):
+        rt.pet.scene.client = provider
+        await _set_scene(post, "red_tape_blue_keys")
+        await post(api + "/permissions", {"camera_enabled": True})
+        meta = await post(api + "/media/source", {"source": "webcam"})
+        pixels = rt.coordinator.heads[rid].world.render_pet_camera()
+        uploaded = await post(api + "/media/frame", {
+            "source": "webcam", "expected_epoch": meta["source_epoch"],
+            "jpeg_base64": base64.b64encode(pixels).decode("ascii"),
+        })
+        assert uploaded["accepted"] and not uploaded["can_locate_on_virtual_desk"]
+        before = rt.memory.create_project(rid, "Desk journal")
+        *_, receipts = await _measure_activity(rt, desk=False)
+        look, write = receipts
+        assert look["ok"] and images == [pixels]
+        assert look["data"]["source"] == ("virtual_desk" if desk else "webcam")
+        assert look["data"]["description"] == caption
+        assert look["data"]["can_locate_on_virtual_desk"] is desk
+        assert not rt.coordinator.jobs and not rt.coordinator.has_motion_authority(rid)
+
+    saved = MemoryStore(settings.memory_dir, [rid]).get_project(rid, before.id)
+    if case == "webcam":
+        assert not write["ok"] and write["project_result"] == "project_observation_unavailable"
+        assert saved == before
+    else:
+        assert write["ok"] and saved.revision == before.revision + 1
+        assert bool(write["data"].get("observation_recorded")) is desk
+        if desk:
+            assert saved.observed_label == "blue key" and saved.observation_source == "virtual_desk"
+        else:
+            assert saved.summary == caption and saved.observation_event_id is None
+            assert saved.observed_label is None and saved.observed_at is None

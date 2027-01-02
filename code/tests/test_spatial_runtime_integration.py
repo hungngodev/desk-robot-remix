@@ -123,7 +123,8 @@ def _seed_safe_grid(
     width: int = 8,
     height: int = 8,
     map_to_odom=None,
-):
+    first_receipt_us: int | None = None,
+) -> int:
     env = SafetyEnvelope(
         footprint_radius_mm=3,
         localization_error_mm=2,
@@ -147,6 +148,8 @@ def _seed_safe_grid(
     )
     cells = tuple((x, y) for y in range(height) for x in range(width))
     now_us = spatial.now_us()
+    # A replacement grid keeps the same body clock even if the pose reader was held.
+    sample_us = 100_000 if first_receipt_us is None else 100_000 + now_us - first_receipt_us
     spatial.record_range_batch(
         robot_id,
         RangeCellBatch(
@@ -158,7 +161,7 @@ def _seed_safe_grid(
             kind="floor_supported",
             lane=0,
             sequence=1,
-            sample_us=100_000,
+            sample_us=sample_us,
             received_us=now_us,
             geometry_qualified=True,
             cells=cells,
@@ -176,13 +179,39 @@ def _seed_safe_grid(
             kind="obstacle_clear",
             lane=4,
             sequence=1,
-            sample_us=100_000,
+            sample_us=sample_us,
             received_us=now_us,
             geometry_qualified=True,
             cells=cells,
         ),
         now_us=now_us,
     )
+    return now_us
+
+
+@pytest.mark.parametrize("elapsed,advance", [(250_000, False), (250_001, False), (250_001, True)])
+async def test_same_boot_grid_clock(settings, monkeypatch, elapsed, advance):
+    from desk_robot.runtime import Runtime
+    from desk_robot.spatial_grid import GridEvidenceError
+
+    rt = Runtime(settings)
+    try:
+        head = SpatialHead("robot-01")
+        clock = rt.spatial.now_us()
+        monkeypatch.setattr(rt.spatial, "now_us", lambda: clock)
+        first = _seed_safe_grid(rt.spatial, head.robot_id, head)
+        clock += elapsed
+        if not advance and elapsed > 250_000:
+            with pytest.raises(GridEvidenceError, match="ToF source clock diverged"):
+                _seed_safe_grid(rt.spatial, head.robot_id, head)
+            assert not rt.spatial.state(head.robot_id).grid.anchored
+        else:
+            _seed_safe_grid(
+                rt.spatial, head.robot_id, head, first_receipt_us=first if advance else None,
+            )
+            assert rt.spatial.state(head.robot_id).grid.anchored
+    finally:
+        await rt.close()
 
 
 def test_spatial_endpoints_and_navigation_fail_closed_by_default(settings, tokens, tmp_path):
@@ -247,10 +276,6 @@ def test_api_spatial_search_navigate_and_target_confirmation(
     """End-to-end API navigate uses SearchViewpoint -> plan_route -> live head steps -> detector verification."""
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
-    async def fake_sizes(_frames, *, max_bytes):
-        return ((640, 480),)
-
-    monkeypatch.setattr("desk_robot.controller.validated_camera_sizes", fake_sizes)
 
     app = create_app(settings)
     op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
@@ -411,7 +436,9 @@ def test_api_spatial_search_navigate_and_target_confirmation(
                 break
             time.sleep(0.05)
 
-        assert job["state"] == "succeeded"
+        assert job["state"] == "succeeded", (
+            observation, job["error"], job["events"], tuple(head.commands), head.frame_seq,
+        )
         expected = {
             "seen": "target_seen_unverified_location",
             "missing": "not_found_after_search",
@@ -451,7 +478,9 @@ def test_api_spatial_search_navigate_and_target_confirmation(
             if job2["state"] in ("succeeded", "failed", "cancelled"):
                 break
             time.sleep(0.05)
-        assert job2["state"] == "succeeded"
+        assert job2["state"] == "succeeded", (
+            "follow-up", job2["error"], job2["events"], tuple(head.commands), head.frame_seq,
+        )
         assert job2["result"]["status"] == "no_current_sighting"
         assert job2["result"]["arrived"] is False
         assert job2["result"]["target_observed"] is False
@@ -924,7 +953,7 @@ async def _setup_hardware_pose_runtime(settings, tmp_path, head: _HardwarePoseHe
     rt.conversation.speaker = SimpleNamespace(interrupt=_noop_interrupt)
     rt.coordinator.heads["robot-01"] = head
     rt.pet.heads["robot-01"] = head
-    _seed_safe_grid(rt.spatial, "robot-01", head, map_to_odom=map_to_odom)
+    head.seed_receipt_us = _seed_safe_grid(rt.spatial, "robot-01", head, map_to_odom=map_to_odom)
     rt.coordinator.multimodal = SimpleNamespace(
         stream_owns_camera=lambda _id: True,
         status=lambda _id: {"camera_stream_connected": True},
@@ -945,6 +974,49 @@ async def _setup_hardware_pose_runtime(settings, tmp_path, head: _HardwarePoseHe
     # Prime continuous PoseFence baseline so subsequent pose_status() is current.
     await head.pose_status()
     return rt
+
+
+@pytest.mark.parametrize("turn_sign", [-1, 1], ids=["aligned", "inverted"])
+async def test_shifted_route_checks_body_turn_before_forward(settings, tmp_path, turn_sign):
+    from desk_robot.spatial_frames import PlanarTransform
+
+    class BodyPose(_HardwarePoseHead):
+        async def status(self):
+            result = await super().status()
+            result["setup"] = {"imu": True, "lift": True, "grip": True, "dir": True}
+            return result
+
+        async def command(self, cmd):
+            receipt = await super().command(cmd)
+            if cmd in ("drive 20 -20 100", "drive -20 20 100"):
+                left, right = map(int, cmd.split()[1:3])
+                self.yaw_mrad += round(math.copysign(1000 * math.pi / 2, right - left))
+            return receipt
+
+    rid = "robot-01"
+    head = BodyPose(rid, x_mm=20, y_mm=-20, ignore_turn=True)
+    transform = PlanarTransform("map", "odom", 40.0, 20.0, math.pi / 2)
+    rt = await _setup_hardware_pose_runtime(settings, tmp_path, head, transform)
+    try:
+        settings.robots[0].dock_turn_sign = turn_sign
+        await rt.coordinator.operator_arm(rid)
+        job = rt.coordinator.navigate(rid, goal=(2, 2))
+        await asyncio.wait_for(rt.coordinator.tasks[job.id], timeout=5)
+        drives = [cmd for cmd in head.commands if cmd.startswith("drive ")]
+        if turn_sign == 1:
+            assert job.state == "failed"
+            assert "diverges from route state" in (job.error or "")
+            assert drives == ["drive 20 -20 100"]
+            assert (head.x_mm, head.y_mm, head.yaw_mrad) == (20, -20, -1571)
+            assert not rt.spatial.state(rid).grid.anchored
+        else:
+            assert job.state == "succeeded", job.error
+            assert drives == ["drive -20 20 100", "drive 20 20 100"]
+            assert (head.x_mm, head.y_mm, head.yaw_mrad) == (20, 0, 1571)
+            assert job.result["final_cell"] == (2, 2)
+            assert job.result["final_heading"] == 2
+    finally:
+        await rt.close()
 
 
 async def test_hardware_navigate_derives_shifted_start_and_heading_from_localized_pose(settings, tmp_path):
@@ -1414,7 +1486,10 @@ async def test_navigation_discards_pose_after_map_epoch_replacement(
         job = rt.coordinator.navigate("robot-01", goal=(3, 2))
         await asyncio.wait_for(entered.wait(), timeout=2)
         old_epoch = rt.spatial.state("robot-01").epoch
-        _seed_safe_grid(rt.spatial, "robot-01", head, map_to_odom=transform)
+        _seed_safe_grid(
+            rt.spatial, "robot-01", head, map_to_odom=transform,
+            first_receipt_us=head.seed_receipt_us,
+        )
         replacement = rt.spatial.state("robot-01")
         replacement_epoch = replacement.epoch
         replacement_grid = replacement.grid
@@ -1464,7 +1539,7 @@ async def test_navigation_cancellation_respects_map_epoch(
 
     monkeypatch.setattr(rt.spatial, "confirm_target_frame", delayed_confirm)
     try:
-        _seed_safe_grid(rt.spatial, robot_id, head)
+        first_receipt_us = _seed_safe_grid(rt.spatial, robot_id, head)
         rt.spatial.record_object_sighting(
             robot_id,
             ObjectEvidence(
@@ -1482,7 +1557,7 @@ async def test_navigation_cancellation_respects_map_epoch(
         old_epoch = rt.spatial.state(robot_id).epoch
         drives = [cmd for cmd in head.commands if cmd.startswith("drive ")]
         if replace_map:
-            _seed_safe_grid(rt.spatial, robot_id, head)
+            _seed_safe_grid(rt.spatial, robot_id, head, first_receipt_us=first_receipt_us)
         current = rt.spatial.state(robot_id)
         epoch = current.epoch
         grid = current.grid

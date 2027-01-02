@@ -4060,6 +4060,8 @@ static void eight_lane_optical_words_are_read_only_and_expire() {
   CHECK(!body.state().armed); // diagnostic cannot grant any motor authority
 }
 
+static desk_robot::ImuAttitudeLimits reload_guided_imu();
+
 static void mpu_slow_lift_stops_before_drive_lease_expires() {
   using desk_robot::BodyProfile;
   for (const auto profile : {BodyProfile::StepperGuarded, BodyProfile::DcGuarded}) {
@@ -4136,7 +4138,7 @@ static void mpu_slow_lift_stops_before_drive_lease_expires() {
     boot_body.require_imu_for_motion(true);
     boot_body.require_imu_attitude_guard(true);
     boot_body.set_imu_identity(4, 0x68, 0);
-    CHECK(boot_body.configure_imu_attitude_limits({{0, 0, 16384}, 800, 12000, 20000}));
+    CHECK(boot_body.configure_imu_attitude_limits(reload_guided_imu()));
     for (std::uint32_t now : {50U, 100U}) {
       imu.at_ms = now;
       fresh(boot_guard, now);
@@ -5002,6 +5004,60 @@ struct FixedCalibrationStorage {
   }
 };
 using ImuCalibrationStorage = FixedCalibrationStorage<28>;
+
+// Replay the command sequence checked against configure_imu by test_body_setup.py.
+static desk_robot::ImuAttitudeLimits reload_guided_imu() {
+  const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};
+  const char* const transcript[] = {
+#include "guided_imu_commands.inc"
+  };
+  desk_robot::CliffGuard guard;
+  CHECK(guard.configure(config()));
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+  body.set_boot_epoch(7);
+  body.require_imu_for_motion(true);
+  body.require_imu_attitude_guard(true);
+  body.set_imu_identity(4, 0x68, 0);
+  desk_robot::BerryReading imu{};
+  imu.model = desk_robot::BerryModel::Mpu6050;
+  imu.valid = true;
+  imu.low_g_status_valid = true;
+  imu.accel[2] = 16384;
+  std::uint32_t now = 0;
+  for (const auto* line : transcript) {
+    const std::string command(line);
+    if (command == "status") {
+      now += 50U;
+      fresh(guard, now);
+      imu.at_ms = now;
+      body.set_imu(imu);
+    }
+    const auto reply = send(body, command, now, true);
+    if (command == "status") {
+      CHECK(reply.find("\"acc\":[0,0,16384]") != std::string::npos);
+    } else {
+      CHECK(reply == "OK " + command.substr(0, command.find(' ')));
+    }
+    CHECK(!body.state().armed && !body.state().servos_attached);
+    CHECK(body.state().left == 0 && body.state().right == 0 && body.drive_remaining(now) == 0);
+  }
+  CHECK(now == 400 && body.imu_attitude_configured());
+  const auto good = body.imu_attitude_limits();
+  const desk_robot::ImuAttitudeLimits expected{{0, 0, 16384}, 789, 12288, 20480};
+  CHECK(desk_robot::encode_stored_imu_calibration(good, owner) ==
+        desk_robot::encode_stored_imu_calibration(expected, owner));
+  ImuCalibrationStorage store;
+  CHECK(desk_robot::write_stored_imu_calibration(store, owner, good));
+  const auto saved = store.bytes;
+  auto invalid = good;
+  invalid.upright_accel[2] = 0;
+  CHECK(!desk_robot::write_stored_imu_calibration(store, owner, invalid));
+  CHECK(store.bytes == saved && store.length == saved.size());
+  desk_robot::ImuAttitudeLimits loaded{};
+  CHECK(desk_robot::read_stored_imu_calibration(store, owner, loaded));
+  CHECK(desk_robot::encode_stored_imu_calibration(loaded, owner) == saved);
+  return loaded;
+}
 
 static void installed_imu_storage_requires_owner_and_verified_write() {
   const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};

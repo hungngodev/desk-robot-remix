@@ -1058,6 +1058,46 @@ async def test_transmit_clears_speaking_status_when_final_stop_fails(bridge, mon
     assert cleared == [True]
 
 
+async def test_single_head_input_during_kokoro_synthesis(bridge):
+    import httpx
+    from desk_robot.conversation import Conversation
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    head = conn("mac-01")
+    bridge.register(head)
+    app = bridge.create_app()
+    session = next(r.handler for r in app.router.routes() if r.resource.canonical == "/session")
+    head.client_listen_mode = "realtime"
+    head.device_aec_configured = head.device_aec_reference_healthy = True
+    robot = SimpleNamespace(id="robot-01", device_id=head.device_id, voice="af_heart")
+    settings = SimpleNamespace(
+        mode="hardware", robots=[robot], pet_quiet_hours=None,
+        speech_bridge_url="http://bridge.invalid",
+        speech_bridge_token_env="DESK_ROBOT_SPEECH_TOKEN",
+        kokoro_url="http://kokoro.invalid",
+    )
+    blocked = []
+    frame = b"new user onset"
+    assert not bridge.suppress_message(head, frame)
+
+    async def transport(request):
+        if request.url.path == "/session":
+            response = await session(body_request(json.loads(request.content)))
+            return httpx.Response(response.status, json=json.loads(response.text))
+        assert request.url.path == "/v1/audio/speech"
+        assert bridge.active_device_id is None and not bridge.lease_transmission_started
+        blocked.append(bridge.suppress_message(head, frame))
+        return httpx.Response(200, content=b"RIFF")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        conversation = Conversation(settings, None, KokoroHeadSpeaker(settings, client))
+        assert not await conversation.say_proactive(
+            robot, "Here is my answer.", deliberate=True, admission_check=lambda: not blocked,
+        )
+    assert not bridge.lease_ids and not bridge.suppress_message(head, frame)
+    assert blocked == [False]
+
+
 def test_only_current_duplex_speaker_passes_microphone_while_group_talks(bridge):
     one, two = conn("mac-01"), conn("mac-02")
     one.client_listen_mode = "realtime"
@@ -6486,6 +6526,74 @@ async def test_interrupt_waits_for_authenticated_head_flush_ack_and_fails_closed
         assert readiness["device_aec_reference_healthy"] is True
         assert readiness["device_aec_measured"] is False
         assert readiness["stop_latency"]["count"] >= 3
+
+
+async def test_late_operator_response_keeps_new_bridge_transmission(bridge, settings, monkeypatch):
+    """Hold only HTTP delivery after a correlated drain, never the grant or head lock."""
+    import httpx
+    from desk_robot.conversation import KokoroHeadSpeaker
+
+    head, _, _, _ = _mac_pair(bridge, monkeypatch)
+    robot = settings.robot("robot-01")
+    robot.device_id = head.device_id
+    drained, deliver = asyncio.Event(), asyncio.Event()
+    send = head.websocket.send
+    grants, flushes = [], []
+
+    async def acknowledge(raw):
+        await send(raw)
+        if isinstance(raw, bytes):
+            return
+        msg = json.loads(raw)
+        if msg.get("flush") is True:
+            flushes.append(msg["flush_generation"])
+            assert bridge.suppress_message(head, json.dumps({
+                "session_id": head.session_id, "type": "desk_robot_flush_ack",
+                "flush_generation": flushes[-1], "queue_drained": True, "queued_pcm_samples": 0,
+            }))
+
+    head.websocket.send = acknowledge
+    async with TestClient(TestServer(bridge.create_app())) as server:
+        async def route(request):
+            if request.url.path.endswith("/v1/audio/speech"):
+                return httpx.Response(200, content=_pcm_wav_bytes([0] * 1920))
+            path = "/" + request.url.path.rsplit("/", 1)[-1]
+            headers = {"Authorization": request.headers["Authorization"]}
+            async with server.post(
+                path, headers=headers, json=json.loads(request.content),
+            ) as reply:
+                result = await reply.json()
+                assert reply.status == 200, result
+            if path == "/session" and result["enabled"]:
+                grants.append(result["lease_id"])
+            if path == "/interrupt":
+                assert result["head_queue_drained"] and result["queued_pcm_samples"] == 0
+                assert flushes == [result["flush_generation"]]
+                drained.set()
+                await deliver.wait()
+            return httpx.Response(200, json=result)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(route), trust_env=False,
+        ) as client:
+            speaker = KokoroHeadSpeaker(settings, client, require_head_drain_receipt=True)
+            async with speaker.session([robot]):
+                await speaker.say(robot, "The first answer.", utterance_id="first")
+            assert speaker.last_playback_receipt_for(robot.id).status == "transmitted"
+            stop = asyncio.create_task(speaker.operator_stop(robot))
+            try:
+                await asyncio.wait_for(drained.wait(), 2)
+                async with speaker.session([robot]):
+                    await speaker.say(robot, "The next answer.", utterance_id="next")
+                assert len(grants) == len(set(grants)) == 2
+                current = speaker.last_playback_receipt_for(robot.id)
+                assert current.utterance_id == "next" and current.status == "transmitted"
+                assert not stop.done()
+            finally:
+                deliver.set()
+                await asyncio.wait_for(stop, 2)
+            assert len(flushes) == 1
+            assert speaker.last_playback_receipt_for(robot.id) == current
 
 
 def test_human_vad_expires_across_suspend(bridge, monkeypatch):

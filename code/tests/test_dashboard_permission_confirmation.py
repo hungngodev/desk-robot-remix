@@ -117,13 +117,14 @@ function statusUnavailable(retry) {
     await click(camera); confirmed(camera); statusUnavailable(false);
     await click(camera); confirmed(camera); statusUnavailable(false);
     assert.equal(reads, 2, 'terminal status requires reopening, not another read');
-  } else if (scenario === 'superseded') {
-    const first = click(camera); await tick();
-    await click(camera); confirmed(camera);
-    release('old-camera'); await first;
+  } else if (scenario === 'superseded' || scenario === 'late_failure') {
+    const first = click(field); await tick();
+    await click(field); confirmed(field);
+    release('old-choice'); await first;
+    assert.ok(!logs.some(row => row[1] === 'Permission not confirmed'));
     // A superseded save receipt must not initiate another display read.
     assert.equal(reads, 2);
-    confirmed(camera);
+    confirmed(field);
   } else {
     await click(field);
     if (scenario.startsWith('confirmed')) {
@@ -151,6 +152,8 @@ function statusUnavailable(retry) {
   assert.equal(opens, 0);
   assert.equal(timers.length, ['confirmed_auth', 'terminal'].includes(scenario) ? 0 : 1,
     'one status polling owner, retired by terminal status failure');
+  assert.equal(pending.size, 0);
+  console.log('permission-replay-complete');
 })().catch(error => {console.error(error); process.exitCode = 1});
 """
 
@@ -166,6 +169,8 @@ function statusUnavailable(retry) {
         ("camera_enabled", "denied_save"),
         ("camera_enabled", "siblings"),
         ("camera_enabled", "superseded"),
+        ("camera_enabled", "late_failure"),
+        ("mic_enabled", "late_failure"),
         ("camera_enabled", "stale_status"),
         ("camera_enabled", "terminal"),
     ],
@@ -205,6 +210,7 @@ async def test_permission_confirmation_outlives_display_failure(
         initial = scenario.startswith("confirmed") or scenario in {
             "siblings",
             "superseded",
+            "late_failure",
             "stale_status",
             "terminal",
         }
@@ -263,8 +269,9 @@ async def test_permission_confirmation_outlives_display_failure(
                 assert saved() == previous
                 if failure == "storage":
                     assert response.json() == {"detail": "Input permissions could not be saved"}
-                    unchanged = (await browser.get(path + "/state")).raise_for_status().json()
-                    assert unchanged["media"][key] is previous[key]
+                    # Revocation is immediate; a grant waits for a durable commit.
+                    live = (await browser.get(path + "/state")).raise_for_status().json()
+                    assert live["media"][key] is (previous[key] and next_value)
             else:
                 assert response.json()["media"][key] is next_value
                 assert saved() == {**previous, key: next_value}
@@ -300,10 +307,12 @@ async def test_permission_confirmation_outlives_display_failure(
             # display owner tried another read. It must not be requested.
             await status(failure="network")
             await choice(field, True)
-        elif scenario == "superseded":
-            await choice(field, False, hold="old-camera")
+        elif scenario in {"superseded", "late_failure"}:
+            failure = "storage" if scenario == "late_failure" else None
+            await choice(field, False, failure=failure, hold="old-choice")
             await choice(field, False)
             await status()
+            assert saved()[field] is False
         elif initial:
             await choice(field, False)
             await status(failure=scenario.removeprefix("confirmed_"))
@@ -337,3 +346,5 @@ async def test_permission_confirmation_outlives_display_failure(
             timeout=7,
         )
         assert result.returncode == 0, result.stderr
+        # An unresolved promise alone cannot keep Node running.
+        assert "permission-replay-complete" in result.stdout.splitlines(), scenario
