@@ -55,6 +55,26 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
+def check_sources():
+    code = Path.cwd().resolve()
+    for name, module in tuple(sys.modules.items()):
+        if name.startswith(("desk_robot.", "test_")) or name in {"desk_robot", "conftest"}:
+            source = getattr(module, "__file__", None)
+            if source and not Path(source).resolve().is_relative_to(code):
+                import pytest
+
+                pytest.exit(f"Import outside isolated checkout: {name}", returncode=4)
+
+
+def pytest_collection_finish(session):
+    check_sources()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus in (0, 1):
+        check_sources()
+
+
 def main():
     if sys.version_info[:2] != (3, 11) or not __debug__:
         raise SystemExit("Use the locked Python 3.11 Lab environment with assertions on")
@@ -76,11 +96,12 @@ def main():
                 home.mkdir()
                 env = dict(PATH=os.environ["PATH"], HOME=str(home), TMPDIR=str(home),
                            PYTHONPATH=os.pathsep.join(str(code / p) for p in
-                                                     [".", "laptop/src", "tests", "scripts"]),
+                                                     [".", "laptop/src", "tests", "scripts",
+                                                      Path(__file__).resolve().parent]),
                            PYTHONDONTWRITEBYTECODE="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                            MUJOCO_GL="egl", LIBGL_ALWAYS_SOFTWARE="1")
                 args = [sys.executable, "-m", "pytest", "-p", "pytest_asyncio.plugin",
-                        "-p", "no:cacheprovider", path, "-k", expr]
+                        "-p", "no:cacheprovider", "-p", "replay_baseline", path, "-k", expr]
                 def run(label, *flags, args=args, code=code, env=env, i=i):
                     p = subprocess.run(args + list(flags), cwd=code, env=env, text=True,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
