@@ -1787,6 +1787,7 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
     rounds = []
     attempts = []
     edits = []
+    previews = []
     late = case.endswith("-late-corrected")
     title = "Moon puzzle"
     corrected = case.endswith("-corrected")
@@ -1804,6 +1805,7 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             prior = rows[0]["data"]
             assert prior["revision"] == 1 and not prior["created"]
             shown = {p["id"]: p["revision"] for p in ctx["active_projects"]}
+            previews.append(shown.get(prior["project_id"]))
             if shown.get(prior["project_id"], 1) > 1:
                 return _say('{"action":"silence"}')
             edit = {
@@ -1839,28 +1841,31 @@ async def test_rediscovered_project_keeps_owner_revision(tmp_path, monkeypatch, 
             if late and updating:
                 await correct()
             results = await execute(registry, calls, *args, **kwargs)
-            if corrected and not late and results[0].project_result == "project_existing":
+            found = any(r.project_result == "project_existing" for r in results)
+            if corrected and not late and found:
                 await correct()
-            if updating:
-                result, = results
-                assert result.call_id == call.call_id
-                edits.append((result.ok, result.project_result))
+            if updating and not results:
+                assert call.turn_generation != rt.pet.turn_states[_ROBOT].generation
+                edits.append((False, "retired"))
+            elif updating:
+                assert len(results) == 1 and results[0].call_id == call.call_id
+                edits.append((results[0].ok, results[0].project_result))
             return results
 
         monkeypatch.setattr(ActiveToolRegistry, "execute_batch", after_lookup)
         state = await _opportunity(rt)
         saved = rt.memory.get_project(_ROBOT, game.id)
         assert saved.summary == ("Keep green." if corrected else "Try blue."), (
-            edits, saved.summary, saved.revision,
+            previews, attempts, edits, saved.summary, saved.revision,
         )
         assert saved.revision == 2
         if late:
             # A visible owner edit may retire the in-flight turn before a receipt.
             assert len(attempts) == 1
-            assert edits in ([], [(False, "project_revision_conflict")])
+            assert edits in ([(False, "retired")], [(False, "project_revision_conflict")])
             assert not rt.conversation.speaker.spoken
             with capsys.disabled():
-                print(case, attempts, edits, state.last_initiative_suppression)
+                print(case, previews, attempts, edits)
         elif not corrected:
             assert edits == [(True, "project_updated")]
         if case in {"visible", "visible-quiet"}:
