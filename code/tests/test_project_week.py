@@ -2019,7 +2019,8 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
             prior_labels[project["id"]] = prior["label"]
             history.append([project["title"], prior["label"]])
     confirmed = {
-        (r["data"]["project_id"], r.get("event"), r["data"]["revision"]) for r in receipts
+        (r["data"]["project_id"], r.get("event"), r["data"]["revision"], r.get("selected_label"))
+        for r in receipts
         if r.get("project_result") in ("project_created", "project_updated") and r["ok"]
         and r["data"].get("observation_recorded")
     }
@@ -2041,7 +2042,8 @@ def _observation_trace(first, receipts, previous, current, capture_window=None):
             pid == project["id"] and old.get("revision", 0) < revision <= project["revision"]
             and origin == event
             and (revision == project["revision"] or len(looks) == 1)
-            for pid, origin, revision in confirmed
+            and (selected is None or selected == label)
+            for pid, origin, revision, selected in confirmed
         )
         if acknowledged:
             assert any(
@@ -2181,6 +2183,9 @@ async def _measure_activity(rt, *, desk):
                 row = {"name": result.name, "ok": result.ok, "data": result.data}
                 if result.ok and result.data.get("observation_recorded"):
                     row["event"] = turn.source_event_id
+                    # An explicit selector is exact in _ProjectLook.select; storage strips it.
+                    selected = submitted[result.call_id].get("observed_label")
+                    row["selected_label"] = selected.strip() if selected is not None else None
                 if result.ok and result.project_result == "project_updated":
                     edit = submitted.pop(result.call_id)
                     assert edit["project_id"].strip() == result.data["project_id"]
