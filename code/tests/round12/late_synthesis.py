@@ -3,7 +3,8 @@
 Run explicitly with pytest from code/. Native ASR callbacks, provider replies, WAV
 and playback receipts are synthetic; real routing, virtual pixels, speech adapter,
 ownership, and persistent turn handling run unchanged.
-The resistant arm characterizes current serialization, not desired latency.
+Loopback arms retain the runtime HTTP client with a synthetic local WAV server.
+The resistant mock arm characterizes current serialization, not desired latency.
 If fresh playback becomes possible before release, replace the lock probe
 with fresh-clip-before-release checks and retain the obsolete audio oracles.
 """
@@ -13,10 +14,12 @@ import base64
 import json
 import time
 import wave
+from contextlib import asynccontextmanager
 from io import BytesIO
 
 import httpx
 import pytest
+from aiohttp import web
 from desk_robot.api import create_app
 from desk_robot.mac_voice import MacVoice
 from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
@@ -35,13 +38,18 @@ def wav(pcm):
     return out.getvalue()
 
 
-@pytest.mark.parametrize("order", ["normal", "cooperative", "late_resistant"])
+@pytest.mark.parametrize("order", [
+    "normal", "cooperative", "late_resistant", "http_before_ack", "http_after_ack",
+    "http_partial_after_ack", "http_serial",
+])
 async def test_correction_during_held_synthesis(tmp_path, monkeypatch, order):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
+    loopback = order.startswith("http_")
     app = create_app(settings)
     started, cancelled, release, returned = (asyncio.Event() for _ in range(4))
+    new_at_server = asyncio.Event()
     clips = asyncio.Queue()
     new_plan_done, waiting_on_session = asyncio.Event(), asyncio.Event()
     commands, turns, receipts, synthesis = [], [], [], []
@@ -112,13 +120,60 @@ async def test_correction_during_held_synthesis(tmp_path, monkeypatch, order):
             note("play_" + ("old" if base64.b64decode(command["pcm"]) == old_pcm else "new"))
             clips.put_nowait(command)
 
+    @asynccontextmanager
+    async def speech_endpoint():
+        if not loopback:
+            yield
+            return
+
+        async def synth(request):
+            text = (await request.json())["input"]
+            synthesis.append(text)
+            if text == OLD_REPLY:
+                if order == "http_partial_after_ack":
+                    stream = web.StreamResponse()
+                    await stream.prepare(request)
+                    await stream.write(wav(old_pcm)[:44])
+                    note("old_wav_header_sent")
+                started.set()
+                await release.wait()
+                note("old_http_handler_finished")
+                returned.set()
+                if order == "http_partial_after_ack":
+                    return stream
+                return web.Response(body=wav(old_pcm))
+            assert text == NEW_REPLY
+            note("new_http_request")
+            new_at_server.set()
+            if order == "http_serial":
+                # The client may cancel while a single-worker service is still busy.
+                await returned.wait()
+            return web.Response(body=wav(new_pcm))
+
+        server = web.Application()
+        server.router.add_post("/v1/audio/speech", synth)
+        runner = web.AppRunner(server, handler_cancellation=False)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            settings.kokoro_url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+            yield
+        finally:
+            release.set()
+            await runner.cleanup()
+
     async with (
+        speech_endpoint(),
         app.router.lifespan_context(app),
         httpx.AsyncClient(transport=httpx.MockTransport(service), trust_env=False) as provider,
     ):
         rt = app.state.runtime
         speaker = rt.conversation.speaker
-        rt.conversation.chat.client = speaker.client = provider
+        rt.conversation.chat.client = provider
+        if loopback:
+            assert speaker.client is rt.client
+        else:
+            speaker.client = provider
         voice = MacVoice(rt, send)
         voice.attach()
         rid = voice.rid
@@ -164,7 +219,7 @@ async def test_correction_during_held_synthesis(tmp_path, monkeypatch, order):
 
             await event("onset", 2, text="Actually")
             await event("words", 2, text=NEW_WORDS)
-            if order != "normal":
+            if order != "normal" and not loopback:
                 await asyncio.wait_for(cancelled.wait(), 3)
                 assert not returned.is_set()
             if order == "late_resistant":
@@ -179,7 +234,18 @@ async def test_correction_during_held_synthesis(tmp_path, monkeypatch, order):
                 note("verified_fresh_plan_waiting_for_old_synthesis")
                 release.set()
                 await asyncio.wait_for(returned.wait(), 3)
+            if order == "http_serial":
+                await asyncio.wait_for(new_at_server.wait(), 3)
+                assert not returned.is_set() and clips.empty()
+                note("new_request_at_busy_service")
+                release.set()
+                await asyncio.wait_for(returned.wait(), 3)
             second = await asyncio.wait_for(clips.get(), 3)
+            if loopback and order != "http_serial":
+                assert not returned.is_set() and not release.is_set()
+                if order == "http_before_ack":
+                    release.set()
+                    await asyncio.wait_for(returned.wait(), 3)
             assert base64.b64decode(second["pcm"]) == new_pcm
             assert speaker.playback_key(rid) == second["id"]
             new_receipt = speaker.last_playback_receipt_for(rid)
@@ -201,6 +267,11 @@ async def test_correction_during_held_synthesis(tmp_path, monkeypatch, order):
             await asyncio.wait_for(voice.turn, 3)
             confirmed = speaker.last_playback_receipt_for(rid)
             assert confirmed.confirmed and confirmed.utterance_id == new_receipt.utterance_id
+            if order in ("http_after_ack", "http_partial_after_ack"):
+                assert not returned.is_set()
+                release.set()
+                await asyncio.wait_for(returned.wait(), 3)
+                assert speaker.last_playback_receipt_for(rid) == confirmed
             assert returned.is_set() is (order != "cooperative")
 
             expected = [OLD_REPLY, NEW_REPLY] if order == "normal" else [NEW_REPLY]
