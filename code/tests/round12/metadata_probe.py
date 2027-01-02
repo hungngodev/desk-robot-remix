@@ -55,7 +55,18 @@ def inspect(path):
         "mirror_pairs": n // 2,
         "full_body_byte_lengths": len({len(x.encode()) for x in raw}),
     })
-    assert len(set(meta)) == 1, "Incidental metadata varies; investigate evidence independently"
+    if path.name == "factorial.blind.json":
+        # Distinct decision points: the follow-up has an actual tool exchange.
+        # Keep the scoring key out of this check; require both balanced stages.
+        first = ("system", "user")
+        after = (*first, "assistant", "tool")
+        roles = [tuple(m["role"] for m in json.loads(b)["messages"]) for b in raw]
+        assert n and n % 2 == 0 and Counter(roles) == {first: n // 2, after: n // 2}
+        for stage in (first, after):
+            signatures = {m for r, m in zip(roles, meta, strict=True) if r == stage}
+            assert len(signatures) == 1, f"Incidental metadata varies within {stage}"
+    else:
+        assert len(set(meta)) == 1, "Incidental metadata varies; investigate evidence independently"
     assert len({len(x.encode()) for x in outer_ids}) == 1
     return raw[0]
 
