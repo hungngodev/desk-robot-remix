@@ -1366,9 +1366,13 @@ async def test_speech_adapters_fail_closed_hardening(tmp_path):
 # --- 10. Q8 KokoroHeadSpeaker playback_completed_seq + uint32 wrap ---
 
 
-@pytest.mark.parametrize("deny_grant", [False, True])
+@pytest.mark.parametrize(("deny_grant", "lose_reply"), [
+    pytest.param(False, False, id="False"),
+    pytest.param(True, False, id="True"),
+    pytest.param(False, True, id="lost-response"),
+])
 async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
-    tmp_path, monkeypatch, deny_grant,
+    tmp_path, monkeypatch, deny_grant, lose_reply,
 ):
     """Head-wide progress is not an utterance-correlated reminder receipt."""
     from desk_robot.conversation import KokoroHeadSpeaker
@@ -1381,6 +1385,8 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
 
     transport = []
     block_timer = False
+    lost_attempts = []
+    timer_message = "Check the tea."
 
     class SeqHead:
         async def status(self):
@@ -1403,8 +1409,15 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
                 "lease_id": body["lease_id"],
                 "passive": body.get("passive", False),
             })
+        if request.url.path.endswith("/interrupt") and lose_reply:
+            return httpx.Response(200, json={
+                "device_id": body["device_id"], "interrupted": True, "head_flush_requested": True,
+            })
         assert request.url.path.endswith("/speak")
         speech_submissions.append(body["text"])
+        if lose_reply and body["text"] == timer_message:
+            lost_attempts.append(speaker.last_playback_receipt_for(robot.id).utterance_id)
+            raise httpx.ReadError("Lost timer response", request=request)
         return httpx.Response(200, json={
             "device_id": body["device_id"],
             "transmitted": True,
@@ -1467,7 +1480,7 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
 
             # A separate timer must survive refusal before any /speak attempt.
             timer = memory.create_standing_intent(
-                robot.id, "timer", "tea", "Check the tea.", due_at=time.time() - 1,
+                robot.id, "timer", "tea", timer_message, due_at=time.time() - 1,
             )
 
             # With one enabled pet the offer returns immediately after scheduling.
@@ -1505,7 +1518,7 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
                     warm is not None and warm.id == timer.id,
                     cold is not None and cold.id == timer.id,
                 )
-            seq_queue.extend([12, 13])
+            seq_queue.extend([12] if lose_reply else [12, 13])
             transport.clear()
             scheduled = await wake()
             submitted = speech_submissions == [*before, timer.message]
@@ -1515,13 +1528,25 @@ async def test_q8_kokoro_head_speaker_playback_completed_seq_and_wrap(
                 ), (recovery, scheduled, submitted, transport)
             assert scheduled and submitted
             assert not seq_queue
-            assert memory.get_standing_intent(timer.id).state == "ambiguous"
+            settled = memory.get_standing_intent(timer.id)
+            assert settled.state == "ambiguous"
+            if lose_reply:
+                assert "interrupt" in transport and not conv.speaker_stop_unconfirmed
+                assert not speaker.lease_retirement_uncertain
+                aborted = speaker.last_playback_receipt_for(robot.id)
+                assert aborted.status == "aborted" and aborted.utterance_id == settled.attempt_id
+                assert settled.delivery_count == 0 and settled.attempt_id
+                assert lost_attempts == [settled.attempt_id]
+                cold_store = MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
+                assert cold_store.get_standing_intent(timer.id) == settled
+                assert cold_store.due_timer(robot.id) is None
             assert memory.due_timer(robot.id) is None
             assert memory.get_standing_intent(original.id) == spent
 
             transport.clear()
             assert not await wake()
             assert not transport and speech_submissions == [*before, timer.message]
+            assert memory.get_standing_intent(timer.id) == settled
 
             # Case B: uint32 wraparound still counts as generic head progress.
             seq_queue.extend([0xFFFFFFFF, 0])
