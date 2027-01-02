@@ -4098,7 +4098,9 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
         await c.close()
 
 
-@pytest.mark.parametrize("slip_phase", ["lift_up", "sixth_read", "hold_interval"])
+@pytest.mark.parametrize(
+    "slip_phase", ["lift_up", "sixth_read", "hold_interval", "steady", "steady_slow_lift"],
+)
 async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     settings, tmp_path, slip_phase, simulated_motion_clock, monkeypatch, capsys,
 ):
@@ -4148,7 +4150,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
         if f"lift {up_angle}" in head.commands and head.commands.count(f"lift {up_angle}") >= 1:
             if f"grip {commanded_grip}" != f"grip {open_angle}":
                 lift_polls += 1
-                if slip_phase == "lift_up" and lift_polls < 4:
+                if slip_phase in ("lift_up", "steady_slow_lift") and lift_polls < 4:
                     lift_now = down_angle + 5
                     settled = False
         body["armed"] = head.armed
@@ -4173,15 +4175,18 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
 
     interval = controller.await_hold_interval
     hold_started = None
+    hold_completed = False
     injections = []
 
     async def observe_interval(seconds, **kwargs):
-        nonlocal hold_started
+        nonlocal hold_started, hold_completed
         if seconds != calibration["hold_seconds"]:
             return await interval(seconds, **kwargs)
         hold_started = clock.now_s
         try:
-            return await interval(seconds, **kwargs)
+            result = await interval(seconds, **kwargs)
+            hold_completed = True
+            return result
         finally:
             hold_started = None
 
@@ -4214,6 +4219,7 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     frames = []
 
     async def wait_for_frame(robot_id, after, *, sources, timeout_s):
+        await asyncio.sleep(0)  # Capture on the next replay tick, after the observation fence.
         frames[:] = [SimpleNamespace(
             source="proactive", jpeg=await head.snapshot(), received_at=clock.now_s,
         )]
@@ -4233,15 +4239,22 @@ async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
     try:
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
-        await asyncio.wait_for(c.tasks[job.id], timeout=5)
+        steady = slip_phase in ("steady", "steady_slow_lift")
+        await asyncio.wait_for(c.tasks[job.id], timeout=15 if steady else 5)
         assert lift_cmd_at is not None, (job.error, job.events, head.commands)
         since_lift = clock.now_s - lift_cmd_at
+        assert job._terminal_stop == "acknowledged"
+        assert not c.has_motion_authority(job.robot_id)
+        if steady:
+            assert hold_completed and not injections and not slip_triggered
+            assert since_lift >= calibration["hold_seconds"]
+            assert job.state == "succeeded" and job.result is not None, job.error
+            return
         assert job.state == "failed"
         assert "object_lost" in job.error
-        assert slip_triggered
+        assert slip_triggered and not hold_completed
         assert job.result is None
         assert any(event.startswith("stop acknowledged;") for event in job.events), job.error
-        assert not c.has_motion_authority(job.robot_id)
         stop = c.host_stop_state(job.robot_id)
         assert stop["state"] == "idle_or_confirmed"
         assert not stop["motor_authorized"] and not stop["physical_stop_verified"]
