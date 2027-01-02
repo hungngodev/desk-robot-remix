@@ -47,6 +47,8 @@ async def test_capacity_motion(tmp_path, monkeypatch, clock, fill, event):
         for i in range(fill):
             await ask(f"filler-{i}", "No reply needed.")
         assert len(calls) == fill
+        # Refresh the actual virtual safety sample after the long UI sequence.
+        await rt.pet._touch_from_body(ROBOT, rt.pet.states[ROBOT].generation)
         send = head.command
 
         async def hold(command):
@@ -58,8 +60,11 @@ async def test_capacity_motion(tmp_path, monkeypatch, clock, fill, event):
         monkeypatch.setattr(head, "command", hold)
         moving = True
         try:
-            await ask("newer", QUESTION)
-            job, = [j for j in rt.coordinator.jobs.values() if j.id != first.id]
+            reply = await ask("newer", QUESTION)
+            results = reply["tool_results"]
+            assert len(results) == 1 and results[0]["data"].get("job_id"), results
+            job = rt.coordinator.jobs[results[0]["data"]["job_id"]]
+            assert job.id != first.id
             task = rt.coordinator.tasks[job.id]
             await asyncio.wait_for(entered.wait(), 3)
             assert job.state == "running"
@@ -75,6 +80,7 @@ async def test_capacity_motion(tmp_path, monkeypatch, clock, fill, event):
             release.set()
         await asyncio.wait_for(task, 5)
         print(fill, event, retained, before, after, calls, job.state, job.error)
+        assert set(rt.coordinator.jobs) == {first.id, job.id}
         assert job._terminal_stop == "acknowledged"
         assert not any(head.world.motor) and not rt.coordinator.has_motion_authority(ROBOT)
         if event == "fresh":
