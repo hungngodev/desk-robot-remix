@@ -456,8 +456,9 @@ async def test_proactive_generation_bound_drain_blocks_until_current_drain_evide
     assert speaker.queued_pcm_samples["robot-01"] == 0
 
 
+@pytest.mark.parametrize("stop_order", ["ordinary", "after-successor"])
 async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
-    settings, monkeypatch,
+    settings, monkeypatch, stop_order,
 ):
     """End-to-end KokoroHeadSpeaker(..., require_head_drain_receipt=True) drain fence."""
     monkeypatch.setenv(settings.speech_bridge_token_env, "z" * 32)
@@ -471,7 +472,9 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
     interrupt_calls = []
     fail_speak = True
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    drained, deliver = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url.endswith("/v1/audio/speech"):
             return httpx.Response(200, content=b"RIFF" + b"\x00" * 64)
@@ -521,16 +524,23 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
                     "audible_stop_verified": False,
                 })
             queued_pcm[dev] = 0
-            return httpx.Response(200, json={
+            receipt = httpx.Response(200, json={
                 "device_id": dev,
                 "interrupted": True,
                 "head_flush_requested": True,
                 "head_flush_acknowledged": True,
                 "head_queue_drained": True,
                 "queued_pcm_samples": 0,
-                "flush_generation": 1 if dev == "head-robot-01" else 0,
+                "flush_generation": 2 if interrupt_mode == "operator" else (
+                    1 if dev == "head-robot-01" else 0
+                ),
                 "audible_stop_verified": False,
             })
+            if interrupt_mode == "operator":
+                assert body["revoke_initiative"] is True
+                drained.set()
+                await deliver.wait()
+            return receipt
         raise AssertionError(f"Unexpected URL {url}")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -570,9 +580,36 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
             permission_check=lambda: True,
         ) is True
 
+        # The old head has drained. Delay only delivery of its HTTP response.
+        robot = settings.robot("robot-01")
+        before = speaker.last_playback_receipt_for(robot.id)
+        assert before.status == "transmitted"
+        interrupt_mode = "operator"
+        newer = None
+        stop = asyncio.create_task(speaker.operator_stop(robot))
+        try:
+            await asyncio.wait_for(drained.wait(), 2)
+            assert queued_pcm[robot.device_id] == 0
+            if stop_order == "after-successor":
+                async with speaker.session([robot]):
+                    await speaker.say(robot, "A new answer.", utterance_id="successor")
+                newer = speaker.last_playback_receipt_for(robot.id)
+                assert newer.utterance_id == "successor" and newer.status == "transmitted"
+                assert not stop.done()
+        finally:
+            deliver.set()
+            await asyncio.wait_for(stop, 2)
+        settled = speaker.last_playback_receipt_for(robot.id)
+        if stop_order == "ordinary":
+            assert settled.utterance_id == before.utterance_id and settled.status == "aborted"
+        else:
+            assert queued_pcm[robot.device_id] == 2400
+            assert settled == newer
 
+
+@pytest.mark.parametrize("checkin", [False, True])
 async def test_production_runtime_hardware_enforces_head_drain_receipt_before_successor_grant(
-    settings, tmp_path, monkeypatch,
+    settings, tmp_path, monkeypatch, checkin,
 ):
     """DRX-010: hardware Runtime() sets require_head_drain_receipt=True by default."""
     monkeypatch.setenv(settings.speech_bridge_token_env, "z" * 32)
@@ -586,6 +623,7 @@ async def test_production_runtime_hardware_enforces_head_drain_receipt_before_su
     interrupt_mode = "disabled_drain"
     fail_speak = True
     interrupt_calls = []
+    submissions = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -602,6 +640,7 @@ async def test_production_runtime_hardware_enforces_head_drain_receipt_before_su
                 **({"passive": True} if body.get("passive") else {}),
             })
         if url.endswith("/speak"):
+            submissions.append(body["text"])
             queued_pcm[body["device_id"]] = 2400
             if fail_speak:
                 raise httpx.ReadError("stream interrupted during active speech", request=request)
@@ -668,12 +707,27 @@ async def test_production_runtime_hardware_enforces_head_drain_receipt_before_su
     runtime.client = mock_client
     runtime.conversation.speaker.client = mock_client
     try:
-        with pytest.raises(httpx.ReadError):
-            await runtime.conversation.say_proactive(
-                settings.robot("robot-01"),
-                "hello from production runtime",
-                permission_check=lambda: True,
-            )
+        if checkin:
+            from test_standing_intent_checkin_refund import ambiguous
+
+            original = ambiguous(runtime.memory, "robot-01")
+            assert original is not None
+            assert await runtime.pet.check_ambiguous_standing_intents("robot-01") == []
+            assert runtime.memory.get_standing_intent(original.id) == original
+            assert not submissions
+            runtime.pet.set_voice_monitor_ready(True)
+            assert await runtime.pet.check_ambiguous_standing_intents("robot-01") == []
+            spent = runtime.memory.get_standing_intent(original.id)
+            assert spent.state == "ambiguous" and spent.attempt_id == original.attempt_id
+            assert spent.delivery_count == 0 and spent.checkin_count == 1
+            assert submissions == ["Did you catch my earlier reminder?"]
+        else:
+            with pytest.raises(httpx.ReadError):
+                await runtime.conversation.say_proactive(
+                    settings.robot("robot-01"),
+                    "hello from production runtime",
+                    permission_check=lambda: True,
+                )
         assert queued_pcm["head-robot-01"] == 2400
         assert runtime.conversation.speaker_stop_unconfirmed is True
 
@@ -692,6 +746,10 @@ async def test_production_runtime_hardware_enforces_head_drain_receipt_before_su
         assert queued_pcm == {"head-robot-01": 0, "head-robot-02": 0}
         assert interrupt_calls[-2:] == ["head-robot-01", "head-robot-02"]
         fail_speak = False
+        if checkin:
+            assert await runtime.pet.check_ambiguous_standing_intents("robot-01") == []
+            assert runtime.memory.get_standing_intent(original.id) == spent
+            assert len(submissions) == 1
         assert await runtime.conversation.say_proactive(
             settings.robot("robot-01"),
             "fresh turn after production drain",
@@ -701,3 +759,4 @@ async def test_production_runtime_hardware_enforces_head_drain_receipt_before_su
     finally:
         interrupt_mode = "ok"
         await mock_client.aclose()
+        await asyncio.to_thread(runtime.memory_admission.close)

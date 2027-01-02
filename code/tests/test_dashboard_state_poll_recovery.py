@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import httpx
@@ -23,6 +23,7 @@ _BROWSER = r"""
 const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm');
 const {html, responses, scenario} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = new Map(), timers=[], logs=[];
+let answer, turns=0;
 let calls=0, opens=0, stops=0, posts=0, finishVideo;
 const tick = () => new Promise(setImmediate);
 const stream = {getTracks(){return [{stop(){stops++}}]}};
@@ -48,6 +49,12 @@ vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], {
   window:{setTimeout(cb,ms){timers.push([cb,ms])},addEventListener(){}},
   crypto:{randomUUID(){return 'fixture'}},
   async fetch(url,opts) {
+    if(url.endsWith('/turn')){
+      assert.equal(JSON.parse(opts.body).text,'What follows May?');
+      turns++;
+      await new Promise(resolve=>answer=resolve);
+      return {ok:true,status:200,json:async()=>({action:'speak',text:'June.'})};
+    }
     if(url.endsWith('/desk')){
       return {ok:true,status:200,json:async()=>({desk:{objects:{},robot:{}}})};
     }
@@ -68,6 +75,26 @@ const pulse=async()=>{
 (async()=>{
   await tick();
   assert.equal(calls,1);assert.match(element('indicators').innerHTML,/Mac mic: listening/);
+  if (scenario.startsWith('typed-')){
+    element('turnInput').value='What follows May?';
+    element('turnForm').onsubmit({preventDefault(){}});
+    await tick();
+    assert.equal(turns,1);
+    assert.deepEqual(logs,['What follows May?']);
+    await pulse();
+    if (scenario==='typed-reset'){
+      assert.match(element('indicators').innerHTML,/status unavailable.*retrying/i);
+      await pulse();
+    }
+    const denied=scenario==='typed-denied';
+    assert.equal(calls,scenario==='typed-reset'?3:2);
+    if (!denied) assert.match(element('indicators').innerHTML,/Mac mic: listening/);
+    else assert.equal(timers.length,0);
+    answer();await tick();
+    assert.equal(turns,1);
+    assert.equal(logs.filter(t=>t==='June.').length,denied?0:1,JSON.stringify(logs));
+    return;
+  }
   const click=element('browserCamBtn').onclick();await tick();
   assert.equal(opens,1);assert.equal(stops,0);
   if (scenario==='steady'){
@@ -109,7 +136,10 @@ const pulse=async()=>{
 
 
 @pytest.mark.parametrize(
-    "scenario", ["transient", "network", "steady", "unauthorized", "malformed"]
+    "scenario", [
+        "transient", "network", "steady", "unauthorized", "malformed",
+        "typed-steady", "typed-reset", "typed-denied",
+    ]
 )
 async def test_actual_native_status_recovers_after_transient_dashboard_poll_failure(
     tmp_path, tokens, monkeypatch, scenario
@@ -173,12 +203,18 @@ async def test_actual_native_status_recovers_after_transient_dashboard_poll_fail
                 responses.extend([{"status": 503, "body": None}, {"network": True}])
             if scenario == "network":
                 responses.append({"network": True})
-            if scenario == "unauthorized":
+            if scenario in ("unauthorized", "typed-denied"):
                 denied = await browser.get(
                     path + "/state", headers={"Origin": "https://foreign.invalid"}
                 )
                 assert denied.status_code == 403
                 responses.append({"status": denied.status_code, "body": denied.json()})
+            elif scenario.startswith("typed-"):
+                if scenario == "typed-reset":
+                    responses.append({"network": True})
+                # Same live session, no intervening permission, body or turn change.
+                for _ in range(2):
+                    responses.append({"status": 200, "body": await state()})
             elif scenario == "malformed":
                 responses.append({"status": 200, "malformed": True})
             else:
@@ -462,7 +498,7 @@ async def test_ui_poll_revalidates_actual_cookie_expiry_after_read(ui_poll_setti
 
 
 @pytest.mark.parametrize("cancelled", [False, True], ids=["attached", "detached"])
-async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancelled):
+async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancelled, monkeypatch):
     app = create_app(ui_poll_settings)
     ui = f"/ui/api/pet/{ui_poll_settings.robots[0].id}"
     lifespan = app.router.lifespan_context(app)
@@ -483,8 +519,16 @@ async def test_ui_poll_runtime_close_drains_actual_read(ui_poll_settings, cancel
                         with pytest.raises(asyncio.CancelledError):
                             await poll
                     assert rt.conversation.has_pending_memory_reads()
+                    draining = asyncio.Event()
+                    drain = rt.conversation.drain_memory_reads
+
+                    async def observe_drain():
+                        draining.set()
+                        await drain()
+
+                    monkeypatch.setattr(rt.conversation, "drain_memory_reads", observe_drain)
                     close = asyncio.create_task(lifespan.__aexit__(None, None, None))
-                    await asyncio.sleep(0.03)
+                    await asyncio.wait_for(draining.wait(), 2)
                     assert not close.done() and not app.state.runtime_started
                     assert rt.conversation.has_pending_memory_reads()
                     release.set()
@@ -553,3 +597,139 @@ async def test_ui_poll_uses_existing_bounded_read_capacity(ui_poll_settings):
             rt.memory.get_effective_behavior = original
         assert not rt.conversation.has_pending_memory_reads()
         assert (await browser.get(ui + "/state")).status_code == 200
+
+
+async def test_shutdown_retires_clip_before_detached_read_and_write(ui_poll_settings):
+    robot = ui_poll_settings.robots[0]
+    baseline = asyncio.all_tasks()
+    previous = None
+    for cycle in range(5):
+        previous = await _shutdown_cycle(ui_poll_settings, robot, cycle, previous)
+        remaining = asyncio.all_tasks() - baseline
+        assert not remaining, (cycle, [task.get_name() for task in remaining])
+
+
+async def _shutdown_cycle(ui_poll_settings, robot, cycle, previous):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    rid = robot.id
+    app = create_app(ui_poll_settings)
+    lifespan = app.router.lifespan_context(app)
+    await lifespan.__aenter__()
+    rt = app.state.runtime
+    speaker, owner = rt.conversation.speaker, rt.memory_admission
+    clip_keys, stops = asyncio.Queue(), []
+    entered, release = threading.Event(), threading.Event()
+    note = f"shutdown-{cycle}"
+    tasks = []
+    close = worker = None
+    cancel_waiter = cycle in (1, 3)
+
+    def persist():
+        nonlocal worker
+        worker = threading.current_thread()
+        entered.set()
+        assert release.wait(5), "Write not released"
+        assert rt.memory.remember(
+            rid, note, "Shutdown probe", kind="heard_human", source_robot=rid, witnessed=True,
+        )
+
+    try:
+        assert not owner.has_pending() and not rt.conversation.has_pending_memory_reads()
+        if previous is not None:
+            assert rt.memory.get_episode(rid, previous[0]) is not None
+        speaker.output = SimpleNamespace(
+            submit=lambda _, key: clip_keys.put_nowait(key), stop=stops.append,
+        )
+        speaker.synthesize = AsyncMock(return_value=b"inert clip")
+        clip = asyncio.create_task(speaker.say(robot, "Synthetic playback"))
+        tasks.append(clip)
+        key = await asyncio.wait_for(clip_keys.get(), 2)
+        assert speaker.take_audio(rid, key, "test-player") == b"inert clip"
+        if previous is not None:
+            assert not speaker.finish_playback(rid, previous[1], "test-player", True)
+        assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+        write = asyncio.create_task(owner.submit_optional(
+            request_id=note, robot_id=rid, source="peer_conversation", kind="heard_human",
+            consent_epoch=0, observed_at=time.monotonic(), write=persist, coalescable=False,
+        ))
+        tasks.append(write)
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert worker is not None and worker.is_alive()
+        assert {clip, write} <= asyncio.all_tasks() - {asyncio.current_task()}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+        ) as client:
+            (await client.get("/ui")).raise_for_status()
+            with _hold_next_profile_result(rt.memory) as (read_started, release_read, _):
+                try:
+                    poll = asyncio.create_task(client.get(f"/ui/api/pet/{rid}/state"))
+                    tasks.append(poll)
+                    assert await asyncio.to_thread(read_started.wait, 2)
+                    poll.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await poll
+                    draining = asyncio.Event()
+                    drain = rt.conversation.drain_memory_reads
+
+                    async def on_drain():
+                        draining.set()
+                        await drain()
+
+                    writes_draining = asyncio.Event()
+                    drain_writes = owner.drain
+
+                    async def on_write_drain():
+                        writes_draining.set()
+                        await drain_writes()
+
+                    owner.drain = on_write_drain
+                    rt.conversation.drain_memory_reads = on_drain
+                    close = asyncio.create_task(lifespan.__aexit__(None, None, None))
+                    await asyncio.wait_for(draining.wait(), 2)
+                    assert stops == [key] and not close.done(), cycle
+                    assert speaker.last_playback_receipt_for(rid).status == "aborted"
+                    assert rt.conversation.has_pending_memory_reads() and owner.has_pending()
+                    assert not speaker.finish_playback(rid, key, "test-player", True)
+                    await asyncio.wait_for(clip, 2)
+                    assert not speaker.last_playback_receipt_for(rid).confirmed
+                    assert not speaker.spoken and not write.done()
+                    if cancel_waiter:
+                        assert close.cancel()
+                finally:
+                    release_read.set()
+        # Releasing the read must not let shutdown outrun the admitted write.
+        await asyncio.wait_for(writes_draining.wait(), 2)
+        assert not rt.conversation.has_pending_memory_reads()
+        assert owner.has_pending() and not write.done() and not close.done(), cycle
+        if cancel_waiter:
+            assert close.cancel()
+        release.set()
+        assert (await asyncio.wait_for(write, 2)).committed
+        if cancel_waiter:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(close), 5)
+            assert close.cancelled()
+        else:
+            await asyncio.wait_for(asyncio.shield(close), 5)
+        assert not app.state.runtime_lifespan_active and app.state.runtime_lifespan_owner is None
+        assert rt.process_shutdown_confirmed and rt.client.is_closed, cycle
+        assert not worker.is_alive(), (cycle, worker.name)
+        assert speaker.playback_key(rid) is None and clip_keys.empty(), cycle
+        assert not owner.has_pending() and not rt.conversation.has_pending_memory_reads(), cycle
+        assert rt.memory.get_episode(rid, note) is not None
+        return note, key
+    finally:
+        release.set()
+        speaker.cancel_local_playback(rid)
+        try:
+            if close is None:
+                await lifespan.__aexit__(None, None, None)
+            elif cancel_waiter:
+                with suppress(asyncio.CancelledError):
+                    await close
+            else:
+                await close
+        finally:
+            await asyncio.gather(*tasks, return_exceptions=True)

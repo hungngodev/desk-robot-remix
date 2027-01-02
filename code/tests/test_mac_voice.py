@@ -18,7 +18,7 @@ from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
 from desk_robot.mac_voice import MacVoice, _device_session, build_helper
 from test_memory_tombstone_budget import read_fence
 from test_phase2_virtual_pet import _hold_permission_writer, _wait_for_permission_writes
-from test_phase7_virtual_sessions import _make_settings, _open_app, _set_env_tokens
+from test_phase7_virtual_sessions import _csrf_from_ui, _make_settings, _open_app, _set_env_tokens
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires Apple audio frameworks")
@@ -274,7 +274,7 @@ async def test_current_mac_voice_synthesis_failure_vs_voluntary_silence(
         finally:
             await voice.close()
 
-@pytest.mark.parametrize("interrupt", ["mute", "timed_quiet"])
+@pytest.mark.parametrize("interrupt", ["mute", "timed_quiet", "correction"])
 async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
     tmp_path, monkeypatch, caplog, interrupt,
 ):
@@ -283,12 +283,23 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
     settings.pet_autostart_enabled = False
     app = create_app(settings)
     commands = []
+    played = asyncio.Queue()
+    fresh_pcm = b"\x01\x00" * 160
+
+    def send(command):
+        commands.append(command)
+        if command["op"] == "play":
+            played.put_nowait(command)
+
     synth_started, synth_cancelled, release = (asyncio.Event() for _ in range(3))
 
     async def service(request):
         if request.url.path == "/api/chat":
+            question = json.loads(json.loads(request.content)["messages"][-1]["content"])["text"]
+            answer = ("The red ones." if question == "Actually, the red ones."
+                      else "A reply from the older turn.")
             return httpx.Response(200, json={"message": {"content": json.dumps({
-                "action": "speak", "text": "A reply from the older turn.",
+                "action": "speak", "text": answer,
             })}})
         assert request.url.path == "/v1/audio/speech"
         synth_started.set()
@@ -298,6 +309,9 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
             except asyncio.CancelledError:
                 # An adapter can finish an attempted HTTP request after its owner retired.
                 synth_cancelled.set()
+        if interrupt == "correction":
+            fresh = json.loads(request.content)["input"] == "The red ones."
+            return httpx.Response(200, content=_wav_for_replay(fresh_pcm if fresh else bytes(320)))
         return httpx.Response(404, json={"error": "late voice failure"})
 
     async with (
@@ -311,7 +325,7 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
         rt = app.state.runtime
         speaker = rt.conversation.speaker
         rt.conversation.chat.client = speaker.client = local
-        voice = MacVoice(rt, commands.append)
+        voice = MacVoice(rt, send)
         voice.attach()
         rid = voice.rid
         epoch = commands[-1]["epoch"]
@@ -332,14 +346,22 @@ async def test_retired_mac_synthesis_failure_is_not_a_current_warning(
                 assert not rt.virtual_media.status(rid)["mic_available"]
             else:
                 await voice.event(dict(event="onset", phrase=2, epoch=epoch))
-                await voice.event(dict(
-                    event="words", phrase=2, epoch=epoch, text="Please be quiet for five minutes.",
-                ))
-                await asyncio.wait_for(voice.turn, 2)
-                assert rt.conversation.timed_quiet_active(rid)
+                words = ("Actually, the red ones." if interrupt == "correction"
+                         else "Please be quiet for five minutes.")
+                await voice.event(dict(event="words", phrase=2, epoch=epoch, text=words))
+                if interrupt == "timed_quiet":
+                    await asyncio.wait_for(voice.turn, 2)
+                    assert rt.conversation.timed_quiet_active(rid)
             await asyncio.wait_for(synth_cancelled.wait(), 2)
             release.set()
             await asyncio.gather(old, return_exceptions=True)
+            if interrupt == "correction":
+                clip = await asyncio.wait_for(played.get(), 2)
+                assert base64.b64decode(clip["pcm"]) == fresh_pcm
+                await voice.event(dict(event="ended", id=clip["id"], played=True))
+                await asyncio.wait_for(voice.turn, 2)
+                assert played.empty() and speaker.last_playback_confirmed_for(rid)
+                return
             assert not any(c["op"] == "play" for c in commands)
             assert not speaker.last_playback_confirmed_for(rid)
             assert "Local voice synthesis unavailable" not in caplog.text
@@ -505,10 +527,25 @@ async def test_native_outcome_style_requires_exact_confirmed_event(tmp_path, mon
                 )
                 if case == "positive_then_negative":
                     assert style() == before
+                    learned = {"signal": "positive", "event_id": first[:64]}
+                    for event, feedback in ((first, "Helpful"), (second, "Not helpful")):
+                        row, = outcomes(event)
+                        result = await post(path + "/feedback", {
+                            "event_id": event, "outcome_id": row.id, "feedback": feedback,
+                        })
+                        assert (result["updated"], result["outcome_id"]) == (1, row.id)
+                        assert memory.get_outcome(rid, row.id).feedback == feedback
+                        assert memory.feedback_source_event(rid, learned) == first
+                    await voice.event({"event": "ended", "id": clip_b["id"], "played": True})
+                    assert not speaker.last_playback_confirmed_for(rid)
+                    assert outcomes(second)[0].outcome == "spoken"
+                    assert memory.feedback_source_event(rid, learned) == first
                     await post(path + "/forget", {"event_ids": [second]})
                     assert style() == before
+                    assert memory.feedback_source_event(rid, learned) == first
                     (await user.delete(path + "/memories/" + first)).raise_for_status()
                     assert style() is None
+                    assert all(h.key != "feedback_signal" for h in memory.list_habits(rid))
                 elif case == "positive_then_positive":
                     after = style()
                     assert after is not None and after.source == "confirmed_outcome"
@@ -734,7 +771,86 @@ async def test_mac_operator_stop_owns_the_obsolete_model_turn(
             else:
                 await voice.close()
 
-async def test_reader_failure_closes_input_and_keeps_typed_pet_available(tmp_path, monkeypatch):
+
+@pytest.mark.parametrize("cancel_close", [False, True])
+async def test_device_teardown_reaps_stalled_helper(tmp_path, monkeypatch, cancel_close):
+    _set_env_tokens(monkeypatch)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    # Same protocol in both arms. Simulate stalled EOF cleanup, with a hard exit of its own.
+    helper = """
+import json, sys, threading
+grant = json.loads(input())
+print(json.dumps(dict(event="mic", epoch=grant["epoch"], status="listening")), flush=True)
+sys.stdin.read()
+threading.Event().wait(12)
+"""
+    async with _open_app(create_app(settings)) as (rt, _):
+        ready = asyncio.get_running_loop().create_future()
+        leave, waiting = asyncio.Event(), asyncio.Event()
+        event = MacVoice.event
+
+        async def observe(voice, message):
+            await event(voice, message)
+            if message.get("event") == "mic" and not ready.done():
+                ready.set_result((voice, asyncio.current_task()))
+
+        monkeypatch.setattr(MacVoice, "event", observe)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", helper,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+        wait = proc.wait
+
+        async def observe_wait():
+            waiting.set()
+            return await wait()
+
+        async def session():
+            async with _device_session(rt, proc):
+                await leave.wait()
+
+        monkeypatch.setattr(proc, "wait", observe_wait)
+        closing = asyncio.create_task(session())
+        reader = None
+        try:
+            voice, reader = await asyncio.wait_for(asyncio.shield(ready), 3)
+            assert rt.mac_mic == "listening" and rt.conversation.speaker.output is voice
+            leave.set()
+            await asyncio.wait_for(waiting.wait(), 2)
+            assert proc.stdin.is_closing() and proc.returncode is None
+            if cancel_close:
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(closing), 5)
+            else:
+                await asyncio.wait_for(asyncio.shield(closing), 5)
+            # Allow independently owned cleanup to use the real two-second fallback.
+            done, _ = await asyncio.wait({reader}, timeout=3)
+            assert done and proc.returncode is not None, (proc.returncode, voice.connected)
+            assert not voice.connected and rt.conversation.speaker.output is None
+            assert rt.virtual_media.mic_changed is None and rt.mic_permission_choice is None
+            assert rt.mac_mic == "unavailable"
+        finally:
+            leave.set()
+            proc.stdin.close()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await asyncio.wait_for(wait(), 3)
+            await asyncio.gather(closing, return_exceptions=True)
+            if reader is not None:
+                await asyncio.gather(reader, return_exceptions=True)
+
+
+@pytest.mark.parametrize("followup_channel", [
+    "typed", "voice", "during_synthesis", "replace_during_synthesis",
+])
+async def test_reader_failure_closes_input_and_keeps_typed_pet_available(
+    tmp_path, monkeypatch, followup_channel,
+):
     _set_env_tokens(monkeypatch)
     settings = _make_settings(tmp_path)
     settings.pet_autostart_enabled = False
@@ -746,12 +862,27 @@ print(json.dumps(dict(event='mic', epoch=grant['epoch'], status='listening')), f
 print(json.dumps(dict(event='onset', epoch=grant['epoch'], phrase=1)), flush=True)
 sys.stdin.read()
 """
-    async with app.router.lifespan_context(app):
-        rt = app.state.runtime
+    prompts = []
+    answer = "How about Moon Garden?"
+    reason = "It sounds peaceful."
+
+    async def planner(request):
+        messages = json.loads(request.content)["messages"]
+        prompts.append(json.loads(messages[-1]["content"]))
+        reply = reason if followup_channel != "typed" and len(prompts) == 2 else answer
+        return httpx.Response(200, json={"message": {"content": reply}})
+
+    async with (
+        _open_app(app) as (rt, client),
+        httpx.AsyncClient(transport=httpx.MockTransport(planner), trust_env=False) as provider,
+    ):
+        rt.conversation.chat.client = provider
+        _silent_clip(rt.conversation.speaker, monkeypatch)
 
         async def failed(_):
             raise TimeoutError
 
+        finish_interruption = rt.pet.finish_interruption
         monkeypatch.setattr(rt.pet, "finish_interruption", failed)
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-c", helper,
@@ -762,7 +893,105 @@ sys.stdin.read()
             assert rt.mac_mic == "unavailable"
             assert rt.virtual_media.mic_changed is None
             assert rt.coordinator.voice_blocks_motion() is None
-            assert rt.pet.turn_states["robot-01"].try_advance(priority=3) is not None
+            assert rt.conversation.speaker.output is None
+
+        monkeypatch.setattr(rt.pet, "finish_interruption", finish_interruption)
+        page = await client.get("/ui")
+        headers = {"X-Desk-Robot-UI-CSRF": _csrf_from_ui(page.text)}
+        question = "Suggest a name for my puzzle."
+        speaker = rt.conversation.speaker
+        clips = asyncio.Queue()
+
+        def send(command):
+            if command["op"] == "play":
+                clips.put_nowait(command["id"])
+
+        async def typed(text):
+            response = await client.post(
+                "/ui/api/pet/robot-01/turn", headers=headers, json={"text": text},
+            )
+            assert response.status_code == 200 and response.json()["text"] == answer
+
+        async def complete(voice, task):
+            key = await asyncio.wait_for(clips.get(), 3)
+            receipt = speaker.last_playback_receipt_for(voice.rid)
+            assert receipt.status == "transmitted" and not receipt.confirmed
+            await voice.event(dict(event="ended", id=key, played=True))
+            await asyncio.wait_for(task, 3)
+            assert speaker.last_playback_confirmed_for(
+                voice.rid, utterance_id=receipt.utterance_id,
+            )
+            return receipt.utterance_id
+
+        pending = None
+        release = asyncio.Event()
+        previous = MacVoice(rt, send) if followup_channel == "replace_during_synthesis" else None
+        if followup_channel.endswith("during_synthesis"):
+            entered = asyncio.Event()
+            synthesize = speaker.synthesize
+
+            async def hold(robot, text):
+                if text == answer:
+                    assert speaker.output is previous
+                    entered.set()
+                    await release.wait()
+                return await synthesize(robot, text)
+
+            monkeypatch.setattr(speaker, "synthesize", hold)
+        else:
+            await typed(question)
+        if followup_channel == "typed":
+            await typed("Why that name?")
+            assert not speaker.spoken
+        else:
+            fresh = MacVoice(rt, send)
+            try:
+                if previous is not None:
+                    previous.attach()
+                    await _menu_ack(previous, True)
+                if followup_channel.endswith("during_synthesis"):
+                    pending = asyncio.create_task(typed(question))
+                    await asyncio.wait_for(entered.wait(), 3)
+                    started = speaker.last_playback_receipt_for(fresh.rid)
+                    assert started.status == "admitted" and not pending.done()
+                if previous is not None:
+                    await previous.close()
+                    retired = speaker.last_playback_receipt_for(fresh.rid)
+                    assert retired.status == "aborted" and not retired.confirmed
+                    assert retired.utterance_id == started.utterance_id
+                assert not speaker.spoken and clips.empty()
+                fresh.attach()
+                await _menu_ack(fresh, True)
+                if pending is not None:
+                    release.set()
+                    if previous is None:
+                        assert await complete(fresh, pending) == started.utterance_id
+                    else:
+                        await asyncio.wait_for(pending, 3)
+                        assert clips.empty() and not speaker.spoken
+                        assert speaker.last_playback_receipt_for(fresh.rid) == retired
+                        assert speaker.playback_key(fresh.rid) is None
+                epoch = fresh.media.status(fresh.rid)["mic_epoch"]
+                await fresh.event(dict(event="onset", epoch=epoch, phrase=1))
+                await fresh.event(dict(event="words", epoch=epoch, phrase=1, text="Why that name?"))
+                await complete(fresh, fresh.turn)
+                expected = [answer, reason] if followup_channel == "during_synthesis" else [reason]
+                assert [row["text"] for row in speaker.spoken] == expected and clips.empty()
+            finally:
+                release.set()
+                await fresh.close()
+                if previous is not None and previous.connected:
+                    await previous.close()
+                if pending is not None:
+                    if not pending.done():
+                        pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+        first, followup = prompts
+        assert first["text"] == question and followup["text"] == "Why that name?"
+        assert followup["prior_dialogue"] == [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ]
 
 
 @pytest.mark.parametrize(("command", "partial"), [
@@ -1413,12 +1642,16 @@ async def test_motion_off_stops_existing_virtual_job_and_expires_permit(tmp_path
             release.set()
 
 
-def _silent_clip(speaker, monkeypatch):
+def _wav_for_replay(pcm):
     data = BytesIO()
     with wave.open(data, "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
-        wav.writeframes(bytes(1600))
-    monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=data.getvalue()))
+        wav.writeframes(pcm)
+    return data.getvalue()
+
+
+def _silent_clip(speaker, monkeypatch):
+    monkeypatch.setattr(speaker, "synthesize", AsyncMock(return_value=_wav_for_replay(bytes(1600))))
 
 
 @asynccontextmanager
@@ -1512,6 +1745,117 @@ async def test_mac_interruption_retires_a_pending_survey_save(tmp_path, monkeypa
         assert rt.conversation.speaker.last_playback_confirmed_for(rid) and clips.empty()
         assert not rt.memory.list_projects(rid)
         assert not rt.coordinator.has_motion_authority(rid)
+
+
+@pytest.mark.parametrize("order", ["settled", "adjacent", "late", "reconnect"])
+async def test_mac_reply_at_clip_boundary(tmp_path, monkeypatch, order):
+    invitation = "Want to play a maze game?"
+    fresh_reply = "A fresh puzzle."
+    prompts = []
+
+    def planner(request):
+        prompts.append(json.loads(json.loads(request.content)["messages"][-1]["content"]))
+        text = invitation if len(prompts) == 1 else (
+            fresh_reply if order == "reconnect" else '{"action":"silence"}'
+        )
+        return httpx.Response(200, json={"message": {"content": text}})
+
+    async with _voice_replay(tmp_path, monkeypatch, planner, asyncio.Event()) as replay:
+        rt, voice, emit, clips, outputs = replay
+        speaker, rid = rt.conversation.speaker, voice.rid
+        finish = speaker.finish_playback
+        accepted = []
+
+        def record(*args):
+            accepted.append(finish(*args))
+            return accepted[-1]
+
+        monkeypatch.setattr(speaker, "finish_playback", record)
+        await emit("onset", 1, text="Suggest")
+        await emit("words", 1, text="Suggest a game.")
+        clip = await asyncio.wait_for(clips.get(), 3)
+        first = voice.turn
+        utterance = speaker.last_playback_receipt_for(rid).utterance_id
+        assert speaker.playback_key(rid) == clip
+        if order == "reconnect":
+            assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+            before = voice.media.status(rid)
+            assert before["camera_enabled"]
+            await asyncio.wait_for(voice.close(), 3)
+            assert first.done() and speaker.output is None
+            assert speaker.playback_key(rid) is None
+            assert not speaker.last_playback_confirmed_for(rid, utterance_id=utterance)
+            await rt.apply_owner_permissions(rid, mic_enabled=False)
+            muted = voice.media.status(rid)
+            assert muted["camera_enabled"] and not muted["mic_enabled"]
+            assert muted["mic_epoch"] > before["mic_epoch"]
+            assert await _saved_mic(rt) == 0
+            fresh = MacVoice(rt, voice.send)
+            fresh.attach()
+            try:
+                assert fresh.owner != voice.owner
+                assert outputs[-1] == {
+                    "op": "listen", "epoch": muted["mic_epoch"], "enabled": False,
+                }
+                old_epoch = before["mic_epoch"]
+                await fresh.event(dict(event="mic", epoch=old_epoch, status="listening"))
+                await fresh.event(dict(event="onset", epoch=old_epoch, phrase=1))
+                await fresh.event(dict(
+                    event="words", epoch=old_epoch, phrase=1, text="Stale words.",
+                ))
+                assert rt.mac_mic == "muted" and fresh.pending is None and fresh.turn is None
+                await _menu_ack(fresh, False)
+                await _menu_toggle(fresh)
+                assert await _saved_mic(rt) == 1
+                await _menu_ack(fresh, True)
+                assert rt.mac_mic == "listening" and fresh.media.status(rid)["camera_enabled"]
+                epoch = fresh.media.status(rid)["mic_epoch"]
+                await fresh.event(dict(event="onset", epoch=epoch, phrase=1))
+                await fresh.event(dict(event="words", epoch=epoch, phrase=1,
+                                       text="Suggest another game."))
+                key = await asyncio.wait_for(clips.get(), 3)
+                current = speaker.last_playback_receipt_for(rid)
+                assert key != clip and current.utterance_id != utterance
+                assert current.status == "transmitted" and not current.confirmed
+                # The retired channel cannot confirm even the current clip.
+                await emit("ended", 1, id=clip, played=True)
+                await emit("ended", 1, id=key, played=True)
+                assert not accepted
+                await fresh.event(dict(event="ended", id=clip, played=True))
+                assert accepted == [False] and speaker.playback_key(rid) == key
+                await fresh.event(dict(event="ended", id=key, played=True))
+                assert accepted == [False, True]
+                await asyncio.wait_for(fresh.turn, 3)
+                assert speaker.last_playback_confirmed_for(rid, utterance_id=current.utterance_id)
+                assert [row["text"] for row in speaker.spoken] == [fresh_reply]
+                assert [p["text"] for p in prompts] == ["Suggest a game.", "Suggest another game."]
+            finally:
+                await fresh.close()
+            return
+        if order != "late":
+            await emit("ended", 1, id=clip, played=True)
+            assert accepted == [True]
+        if order == "settled":
+            await asyncio.wait_for(voice.turn, 3)
+        # Buffered native events need not yield to the playback waiter between lines.
+        await emit("onset", 2, text="Let's play")
+        if order == "late":
+            await emit("ended", 1, id=clip, played=True)
+        await emit("words", 2, text="Let's play.")
+        await asyncio.wait_for(voice.turn, 3)
+        await asyncio.gather(first, return_exceptions=True)
+        assert accepted == [order != "late"]
+        _, reply = prompts
+        assert reply["text"] == "Let's play."
+        confirmed = speaker.last_playback_confirmed_for(rid, utterance_id=utterance)
+        retained = {"role": "assistant", "content": invitation} in reply.get("prior_dialogue", [])
+        await asyncio.wait_for(rt.memory_admission.drain(), 3)
+        rows = rt.memory.list_outcomes(rid)
+        first_rows = [r.outcome for r in rows if r.event_id == f"mac_{voice.owner}_1"]
+        next_rows = [r.outcome for r in rows if r.event_id == f"mac_{voice.owner}_2"]
+        expected = order != "late"
+        observed = confirmed, retained, first_rows.count("spoken_confirmed"), next_rows
+        assert observed == (expected, expected, int(expected), ["silence"]), (order, first_rows)
 
 
 @pytest.mark.parametrize("hidden", [True, False])
@@ -1763,3 +2107,342 @@ async def test_mac_broken_pipe_never_marks_clip_transmitted(tmp_path, monkeypatc
             assert speaker.last_playback_receipt_for(voice.rid).status == "aborted"
         finally:
             await voice.close()
+
+
+@pytest.mark.parametrize("question", [
+    "Where did you last see the blue bike?",
+    "Do you remember where you last saw the blue bike?",
+])
+async def test_mac_last_sighting_reaches_recall(tmp_path, monkeypatch, capsys, question):
+    prompts = []
+    summary = "The blue bike was beside the cedar shelf."
+
+    async def model(request):
+        body = json.loads(request.content)
+        prompts.append(body)
+        if len(prompts) == 1:
+            return httpx.Response(200, json={"message": {"tool_calls": [{"function": {
+                "name": "recall", "arguments": {
+                    "op": "search", "scope": "memory", "query": "blue bike",
+                },
+            }}]}})
+        return httpx.Response(200, json={"message": {"content": "I last saw it by the shelf."}})
+
+    release = asyncio.Event()
+    async with _voice_replay(tmp_path, monkeypatch, model, release) as (rt, voice, emit, clips, _):
+        rid = voice.rid
+        assert rt.memory.remember(
+            rid, "past-bike", summary, kind="scene", source_robot=rid, witnessed=True,
+        )
+        await emit("onset", 1, text=question.split()[0])
+        await emit("words", 1, text=question)
+        key = await asyncio.wait_for(clips.get(), 5)
+        await emit("ended", 1, id=key, played=True)
+        await asyncio.wait_for(voice.turn, 5)
+        first, final = prompts
+        context = json.loads(first["messages"][-1]["content"])
+        assert context["text"] == question
+        assert "recall" in {tool["function"]["name"] for tool in first["tools"]}
+        with capsys.disabled():
+            print("Mac Recall hint:", question, "memory_search" in context)
+        receipt, = json.loads(final["messages"][-1]["content"])["tool_results"]
+        assert receipt["ok"] and receipt["name"] == "recall"
+        episodes = receipt["data"]["memory_recall"]["episodes"]
+        assert any(r["event_id"] == "past-bike" and r["summary"] == summary for r in episodes)
+        assert rt.conversation.speaker.last_playback_confirmed_for(rid) and clips.empty()
+        assert not rt.coordinator.has_motion_authority(rid)
+
+
+
+@pytest.mark.parametrize("case", ["idle", "roaming", "explicit-stop"])
+async def test_spoken_quiet_survives_its_own_roaming_stop(tmp_path, monkeypatch, case):
+    async with _mac_menu(tmp_path, monkeypatch, initial=True) as (rt, client, voice, sent):
+        roaming = case != "idle"
+        rid = voice.rid
+        coord = rt.coordinator
+        world = coord.heads[rid].world
+        await rt.apply_owner_permissions(rid, camera_enabled=True, motion_enabled=True)
+        await _menu_ack(voice, True)
+        epoch = voice.media.status(rid)["mic_epoch"]
+        decide = AsyncMock(side_effect=AssertionError("Quiet requires no inference"))
+        monkeypatch.setattr(rt.conversation.chat, "decide", decide)
+        entered, release = asyncio.Event(), asyncio.Event()
+        health = coord._health_for_job
+
+        async def hold(job, *, require_front_clearance=False):
+            result = await health(job, require_front_clearance=require_front_clearance)
+            if require_front_clearance:
+                entered.set()
+                await release.wait()
+            return result
+
+        monkeypatch.setattr(coord, "_health_for_job", hold)
+        try:
+            if roaming:
+                await coord.operator_arm(rid)
+                job = coord.explore(rid)
+                await asyncio.wait_for(entered.wait(), 3)
+                assert job.state == "running" and world.armed and not any(world.motor)
+            assert not rt.conversation.timed_quiet_active(rid)
+            await voice.event(dict(event="onset", epoch=epoch, phrase=1, text="Be quiet"))
+            phrase, reserved = voice.pending
+            _, stopped = await asyncio.wait_for(asyncio.shield(voice.preemption), 4)
+            assert stopped == ((rid,) if roaming else ())
+            if roaming:
+                assert job._terminal_stop == "acknowledged"
+                assert coord.tasks[job.id].done() and not coord.has_motion_authority(rid)
+                assert not world.armed and not any(world.motor)
+            assert voice.pending and voice.pending[0] == 1
+            if case == "explicit-stop":
+                prior = rt.pet.turn_states[rid].generation
+                (await client.post(f"/v1/robots/{rid}/stop")).raise_for_status()
+                assert rt.pet.turn_states[rid].generation > prior
+                assert voice.media.status(rid)["mic_epoch"] == epoch
+            await voice.event(dict(
+                event="words", epoch=epoch, phrase=phrase, text="Be quiet for five minutes.",
+            ))
+            if voice.turn is not None:
+                await asyncio.wait_for(voice.turn, 3)
+            decide.assert_not_awaited()
+            assert not any(cmd["op"] == "play" for cmd in sent)
+            path = rt.settings.memory_dir / "timed_quiet.json"
+            if case == "explicit-stop":
+                assert not rt.conversation.timed_quiet_active(rid)
+                assert not path.exists() or rid not in json.loads(path.read_text())["by_robot"]
+                return
+            assert rt.conversation.timed_quiet_active(rid), (
+                reserved, rt.pet.turn_states[rid].generation, voice.turn,
+            )
+            saved = json.loads(path.read_text())
+            assert saved["by_robot"][rid]["event_ids"] == [f"mac_{voice.owner}_1"]
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("case", ["confirmed", "uncertain", "offline"])
+async def test_visual_reminder_after_helper_restart(tmp_path, monkeypatch, case):
+    from desk_robot.pet_brain import check_ambiguous_standing_intents
+    from standing_cue_fixture import match_stored_standing_cue
+
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid = "robot-01"
+    online, played = case != "offline", case != "uncertain"
+
+    def catalog(request):
+        assert request.method == "GET" and request.url.path == "/api/tags"
+        if not online:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"models": [{"name": rt.settings.model_name}]})
+
+    async def settle(coro):
+        task = asyncio.create_task(coro)
+        clip = asyncio.create_task(clips.get())
+        try:
+            done, _ = await asyncio.wait({task, clip}, timeout=4,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            assert done
+            if clip in done:
+                speaker = rt.conversation.speaker
+                assert speaker.playback_key(rid) == clip.result()
+                assert speaker.last_playback_receipt_for(rid).status == "transmitted"
+                await emit("ended", 0, id=clip.result(), played=played)
+            ids = await asyncio.wait_for(task, 4)
+            return ids, clip in done
+        finally:
+            for pending in (clip, task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(clip, task, return_exceptions=True)
+
+    def sight():
+        return match_stored_standing_cue(rt.pet, rid, "red keys", cue_source="virtual")
+
+    async with _voice_replay(tmp_path, monkeypatch, catalog, asyncio.Event()) as replay:
+        rt, _, emit, clips, _ = replay
+        rt.pet.set_voice_monitor_ready(True)
+        item = rt.memory.create_standing_intent(rid, "virtual", "red keys", "Pack the keys.")
+        assert await rt.conversation.chat.local_model_available() is online
+        ids, sent = await settle(sight())
+        saved = rt.memory.get_standing_intent(item.id)
+        if online:
+            assert sent and ids == ([item.id] if played else [])
+            assert saved.state == ("delivered" if played else "ambiguous")
+            assert saved.delivery_count == int(played)
+        sent_first = sent
+        offline_ok = not sent and ids == [] and saved == item
+
+    was_online = online
+    online = True
+    played = True
+    async with _voice_replay(tmp_path, monkeypatch, catalog, asyncio.Event()) as replay:
+        rt, _, emit, clips, _ = replay
+        rt.pet.set_voice_monitor_ready(True)
+        assert await rt.conversation.chat.local_model_available()
+        assert rt.memory.get_standing_intent(item.id) == saved and clips.empty()
+        ids, sent = await settle(sight())
+        check, asked = await settle(check_ambiguous_standing_intents(rt.pet, rid))
+        assert await settle(check_ambiguous_standing_intents(rt.pet, rid)) == ([], False)
+        end = rt.memory.get_standing_intent(item.id)
+        words = [row["text"] for row in rt.conversation.speaker.spoken]
+        if saved.state == "ambiguous":
+            assert not sent and not ids and check == [item.id] and asked
+            assert len(words) == 1 and "keys" not in words[0].casefold()
+            assert end.attempt_id == saved.attempt_id
+            assert end.state == "ambiguous" and end.delivery_count == 0 and end.checkin_count == 1
+        elif saved.state == "delivered":
+            assert not sent and not ids and not words and not check and not asked
+            assert end.delivery_count == 1
+        else:
+            assert ids == [item.id] and sent and words == [item.message]
+            assert end.delivery_count == 1 and not check and not asked
+        assert was_online or offline_ok, (sent_first, saved.state, saved.delivery_count)
+
+
+async def test_mac_long_history_after_helper_replacement(tmp_path, monkeypatch):
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts, history = [], []
+
+    def model(request):
+        prompts.append(json.loads(json.loads(request.content)["messages"][-1]["content"]))
+        msg = {"content": f"Puzzle suggestion {len(prompts)}."}
+        return httpx.Response(200, json={"message": msg})
+
+    async with _voice_replay(tmp_path, monkeypatch, model, asyncio.Event()) as replay:
+        rt, old, _, clips, _ = replay
+        speaker, rid = rt.conversation.speaker, old.rid
+
+        async def submit(owner, n, text):
+            epoch = owner.media.status(rid)["mic_epoch"]
+            await owner.event(dict(event="onset", epoch=epoch, phrase=n))
+            await owner.event(dict(event="words", epoch=epoch, phrase=n, text=text))
+
+        async def turn(owner, n, text, confirm=True, retired=None):
+            count = len(prompts)
+            await submit(owner, n, text)
+            key = await asyncio.wait_for(clips.get(), 5)
+            assert len(prompts) == count + 1 and prompts[-1]["text"] == text
+            assert prompts[-1].get("prior_dialogue", []) == history[-12:]
+            receipt = speaker.last_playback_receipt_for(rid)
+            assert receipt.status == "transmitted" and not receipt.confirmed
+            if retired is not None:
+                assert retired != key
+                await old.event(dict(event="ended", id=key, played=True))
+                await owner.event(dict(event="ended", id=retired, played=True))
+                assert speaker.playback_key(rid) == key
+                assert speaker.last_playback_receipt_for(rid) == receipt
+            if confirm:
+                await owner.event(dict(event="ended", id=key, played=True))
+                await asyncio.wait_for(owner.turn, 5)
+                assert speaker.spoken[-1]["text"] == f"Puzzle suggestion {count + 1}."
+                history.extend([
+                    {"role": "user", "content": text},
+                    {"role": "assistant", "content": speaker.spoken[-1]["text"]},
+                ])
+            else:
+                await asyncio.wait_for(owner.close(), 5)
+                assert owner.turn.done()
+                assert speaker.output is None and speaker.playback_key(rid) is None
+            assert speaker.last_playback_confirmed_for(
+                rid, utterance_id=receipt.utterance_id) is confirm
+            assert rt.conversation.histories[rid] == history[-20:]
+            assert clips.empty()
+            return key
+
+        for n in range(1, 12):
+            await turn(old, n, f"Suggest a puzzle for card {n}.")
+        retired = await turn(old, 12, "Suggest one more puzzle.", False)
+        fresh = MacVoice(rt, old.send)
+        fresh.attach()
+        try:
+            assert fresh.owner != old.owner and rt.mac_mic == "starting"
+            await submit(fresh, 1, "Unready phrase.")
+            assert fresh.turn is None and len(prompts) == 12 and clips.empty()
+            assert fresh.last_phrase == 0 and fresh.pending is None
+            await _menu_ack(fresh, True)
+            await turn(fresh, 1, "Suggest a fresh puzzle.", retired=retired)
+            await turn(fresh, 2, "Describe another puzzle.")
+            assert len(speaker.spoken) == 13 and len(prompts) == 14
+        finally:
+            await fresh.close()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_project_feedback_after_mac_completion(tmp_path, monkeypatch, confirmed):
+    import test_project_week as w
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    rid, text = w._ROBOT, "Fancy a puzzle?"
+    prompts = []
+
+    def model(request):
+        prompts.append(w._activity_prompt(request))
+        if len(prompts) == 1:
+            return w._native_project_calls([{
+                "op": "promote_project", "title": "Puzzle",
+                "on_success": {"action": "speak", "text": text},
+            }])
+        return w._say('{"action":"silence"}')
+
+    async with _voice_replay(tmp_path, monkeypatch, model, asyncio.Event()) as replay:
+        rt, voice, emit, clips, _ = replay
+        speaker = rt.conversation.speaker
+        task = asyncio.create_task(w._measure_activity(rt, desk=False))
+        try:
+            clip = await asyncio.wait_for(clips.get(), 5)
+            prior = speaker.last_playback_receipt_for(rid)
+            assert prior.status == "transmitted" and speaker.playback_key(rid) == clip
+            await emit("ended", 0, id=clip, played=confirmed)
+            state, _, _, _, rows = await asyncio.wait_for(task, 5)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert len(prompts) == 1 and state.last_activity_decision == "speak"
+        assert prompts[0]["role"] == "initiative" and prompts[0]["event"] is None
+        assert not prompts[0]["is_directed"]
+        assert state.activity_silences == 0 and state.spoken == 1
+        assert len(speaker.spoken) == int(confirmed)
+        receipt = speaker.last_playback_receipt_for(rid)
+        assert receipt.utterance_id == prior.utterance_id
+        assert receipt.status == ("completed" if confirmed else "uncertain")
+        assert receipt.confirmed is confirmed and not receipt.user_acknowledged
+        assert speaker.last_playback_confirmed_for(
+            rid, utterance_id=prior.utterance_id) is confirmed
+        await asyncio.wait_for(rt.memory_admission.drain(), 3)
+        saved, = rt.memory.list_projects(rid)
+        write, = rows
+        assert write["ok"] and write["project_result"] == "project_created"
+        assert saved.id == write["data"]["project_id"] and saved.revision == 1
+        assert saved.title == "Puzzle" and saved.evidence_source == "initiative"
+        assert not saved.last_verified_step and not saved.observation_event_id
+
+    async with w._authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        assert list(rt.memory.list_projects(rid)) == [saved]
+        outcome, = rt.memory.list_outcomes(rid)
+        assert outcome.chosen_action == "speak" and outcome.event_id == saved.source_event_id
+        assert outcome.outcome == ("spoken_confirmed" if confirmed else "spoken")
+        own, = rt.memory.recent_own_utterances(rid)
+        assert own.summary == text
+        habits = {h.key: h.value for h in rt.memory.list_habits(rid)}
+        assert "feedback_signal" not in habits
+        style = {"role": "initiative", "outcome": "spoken"}
+        assert habits.get("last_response_style") == (style if confirmed else None)
+        result = await post(f"{w._API}/feedback", {
+            "event_id": outcome.event_id, "outcome_id": outcome.id, "feedback": "Helpful",
+        })
+        assert result["updated"] == 1 and result["rules_mutated"] is False
+        rated = rt.memory.get_outcome(rid, outcome.id)
+        assert rated.feedback == "Helpful" and rated.outcome == outcome.outcome
+        learned = {h.key: h.value for h in rt.memory.list_habits(rid)}
+        signal = {"signal": "positive", "event_id": outcome.event_id[:64]}
+        assert learned.get("feedback_signal") == (signal if confirmed else None)
+        await w._opportunity(rt)
+        assert len(prompts) == 2
+        past = prompts[-1]["historical_context"]
+        assert "playback unverified" in past and text not in past
+        assert list(rt.memory.list_projects(rid)) == [saved] and not rt.conversation.speaker.spoken
+        assert "Sends=1, distinct=1, questions=1." in past
+        project, = prompts[-1]["active_projects"]
+        assert project["id"] == saved.id
+        assert project.get("origin_turn_feedback") == ("positive" if confirmed else None)

@@ -137,6 +137,185 @@ async def test_honest_desk_vision_red_tape_blue_keys_occlusion_and_spectator():
     assert await vis.detect(await h.snapshot(), "red keys") == []
 
 
+@pytest.mark.parametrize("change", ["reference", "dim", "partial", "hidden", "block"])
+async def test_partial_key_cannot_ground_a_nonexistent_block(change):
+    from io import BytesIO
+
+    from desk_robot.virtual_desk import DeskObject, ground_desk_view
+    from desk_robot.virtual_media import VirtualMediaHub
+    from PIL import Image
+
+    world = VirtualDeskWorld()
+    world.reset("default")
+    visible = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
+    world.set_occluded("red keys", True)
+    hidden = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
+    if change == "block":
+        world.objects["red block"] = DeskObject("red block", 622, 282, (235, 25, 25), "block")
+        visible = Image.open(BytesIO(world.render_pet_camera())).convert("RGB")
+    elif change == "partial":
+        box = (140, 110, 162, 128)
+        visible.paste(hidden.crop(box), box)
+    elif change == "hidden":
+        visible = hidden
+    elif change == "dim":
+        visible = visible.point(lambda x: round(x * 0.9))
+
+    data = BytesIO()
+    visible.save(data, "JPEG", quality=95)
+    hub = VirtualMediaHub(["robot-01"])
+    frame = hub.record_desk_view("robot-01", data.getvalue(), hub.desk_epoch("robot-01"))
+    assert frame.source == "virtual_desk" and frame.jpeg_bytes == data.getvalue()
+    with Image.open(BytesIO(frame.jpeg_bytes)) as pixels:
+        full = change in {"reference", "dim"}
+        for x, present in ((154, full), (166, full or change == "partial")):
+            red, green, blue = pixels.getpixel((x, 119))
+            assert (red - max(green, blue) > 100) == present
+        red, green, blue = pixels.getpixel((115, 119))
+        assert blue - max(red, green) > 100
+        if change == "block":
+            for x in range(163, 172):
+                for y in range(99, 108):
+                    red, green, blue = pixels.getpixel((x, y))
+                    assert red >= 160 and max(green, blue) <= 90
+
+    vision = HonestDeskVision()
+    survey, _ = await ground_desk_view(vision, frame, "")
+    assert "blue key" in survey["visible_matches"]
+    unsupported, match = await ground_desk_view(vision, frame, "spoon")
+    assert unsupported["reason"] == "unsupported_label" and match is None
+    key, subject = await ground_desk_view(vision, frame, "red key")
+    if change != "partial":
+        assert key["detected"] is full
+        assert subject == ("red key" if full else None)
+    block, evidence = await ground_desk_view(vision, frame, "red block")
+    if change == "block":
+        assert evidence == "red block", block
+        (left, top, right, bottom), = block["boxes"]
+        assert left <= 167 < right and top <= 103 < bottom
+    else:
+        assert evidence is None and not block["detected"], (survey, block, evidence)
+
+
+def _block_view(world, scene):
+    from io import BytesIO
+
+    from PIL import Image
+
+    world.set_occluded("blue block", scene != "genuine")
+    render = world.render_pet_camera
+
+    def pixels():
+        with Image.open(BytesIO(render())) as source:
+            image = source.convert("RGB")
+        if scene == "partial":
+            image.paste((245, 245, 245), (140, 110, 162, 128))
+        out = BytesIO()
+        image.save(out, "JPEG", quality=95)
+        return out.getvalue()
+
+    return pixels
+
+
+@pytest.mark.parametrize("scene", ["genuine", "absent", "partial"])
+async def test_preview_does_not_invent_a_block_destination(tmp_path, monkeypatch, scene):
+    from test_phase7_virtual_sessions import _open_app, _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = False
+    async with _open_app(create_app(settings)) as (rt, client):
+        head = rt.coordinator.heads["robot-01"]
+        commands = head.commands.copy()
+        seq = head.camera_identity[1]
+        path = "/v1/robots/robot-01/pickup"
+        headers = {"Authorization": f"Bearer {token}"}
+        request = {
+            "target": "key", "color": "blue",
+            "destination": {"relation": "beside", "target": "block"},
+        }
+        with monkeypatch.context() as patch:
+            patch.setattr(head.world, "render_pet_camera", _block_view(head.world, scene))
+            response = await client.post(path + "/preview", headers=headers, json=request)
+        assert response.status_code == 200
+        pair = response.json()
+        assert pair["frame_sequence"] == seq + 1
+        assert pair["object"]["observed_label"] == "blue key"
+        refused = await client.post(path, headers=headers, json={"target": "block"})
+        assert refused.status_code == 422
+        assert head.commands == commands and not rt.coordinator.jobs
+        assert not rt.coordinator.has_motion_authority("robot-01")
+        if scene == "genuine":
+            assert pair["status"] == "both_visible"
+            assert pair["landmark"]["observed_label"] == "blue block"
+        else:
+            assert pair["status"] == "unresolved", pair["landmark"]
+
+
+@pytest.mark.parametrize("scene", ["genuine", "absent", "partial"])
+async def test_reopened_block_recheck_needs_a_real_block(tmp_path, monkeypatch, scene):
+    import time
+
+    from test_phase7_virtual_sessions import _set_env_tokens
+    from test_project_brain_tool_outcome import _authorized_project_session, _native_project_calls
+    from test_project_week import (
+        _activity_prompt,
+        _look_call,
+        _measure_activity,
+        _observation_trace,
+        _record_view,
+        _say,
+    )
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    prompts = []
+
+    def planner(request):
+        context = _activity_prompt(request)
+        rows = context.get("tool_results", [])
+        if not rows:
+            prompts.append(context)
+            project, = context["active_projects"]
+            call = _look_call()
+            focus = project.get("observation", {}).get("label", "block")
+            call["function"]["arguments"]["focus"] = focus
+            return httpx.Response(200, json={"message": {"tool_calls": [call]}})
+        if rows[-1]["name"] == "look" and rows[-1]["data"].get("detected"):
+            project, = context["active_projects"]
+            return _native_project_calls([_record_view(project, rows[-1]["call_id"])])
+        return _say('{"action":"silence"}')
+
+    traces = []
+    saved = None
+    for visit in range(2):
+        async with _authorized_project_session(tmp_path, token, planner) as (rt, _, _, projects):
+            if not visit:
+                rt.memory.create_project("robot-01", "Desk journal")
+            before, = await projects()
+            if visit:
+                assert before == saved
+            head = rt.coordinator.heads["robot-01"]
+            seq = head.camera_identity[1]
+            with monkeypatch.context() as patch:
+                patch.setattr(head.world, "render_pet_camera", _block_view(head.world, scene))
+                start = time.time()
+                *_, receipts = await _measure_activity(rt, desk=False)
+                window = (start, time.time())
+            assert head.camera_identity[1] == seq + 1
+            assert len(prompts) == visit + 1
+            assert receipts[0]["ok"] and receipts[0]["data"]["captured"]
+            assert "detected" in receipts[0]["data"]
+            saved, = await projects()
+            traces.append(_observation_trace(
+                prompts[visit], receipts, {before["id"]: before}, [saved], window,
+            ))
+    expected = ["blue block"] if scene == "genuine" else []
+    assert traces[1]["confirmed_rechecks"] == expected, traces
+    assert saved["observed_label"] == (expected[0] if expected else None)
+
+
 async def test_same_color_neighbors_with_a_closed_ring_stay_distinct():
     world = VirtualDeskWorld()
     world.move_object("red keys", 510, 280)

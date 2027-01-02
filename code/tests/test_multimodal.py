@@ -23,7 +23,6 @@ from desk_robot.pet import PetController
 from desk_robot.pet_brain import build_active_tool_registry
 from desk_robot.proactive_brain import InteractionTurn, ToolCall, TurnState
 from desk_robot.scene_motion import scene_change_mask
-from desk_robot.sleep_clock import continuous_monotonic
 from desk_robot.transport import HttpHead
 from desk_robot.vision import VISION_ABSTENTION, OllamaScene, VisualChangeGate
 from PIL import Image, ImageDraw
@@ -214,9 +213,15 @@ async def test_snapshot_keeps_original_stream_receipt_and_device_clock(already_s
 
 
 @pytest.mark.parametrize(
-    "case", ["expired", "prior_turn", "missing", "abstains", "initiative", "disabled"],
+    "case", ["expired", "prior_turn", "missing", "abstains", "initiative", "disabled",
+             "idle-recent", "idle-refresh"],
 )
-async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, monkeypatch):
+async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(
+    case, monkeypatch, capsys,
+):
+    from desk_robot.brain_arbiter import PRIORITY_INITIATIVE
+
+    idle = case.startswith("idle-")
     rid = "robot-01"
     peer = "robot-02"
     question = "What is beside my mug?"
@@ -284,15 +289,18 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                 prior, original_time = await anext(stream)
                 mm._sync_camera_boot(rid)
                 age = 7.0 if case in ("expired", "missing") else 0.0
+                if idle:
+                    age = 0.0 if case == "idle-recent" else 0.7
                 mm.hub.offer_prepared(
                     rid, _prepare(prior), original_time - age, source="speech",
                     source_identity=head._last_camera,
-                    received_continuous_at=continuous_monotonic() - age,
+                    received_continuous_at=head._stream_received_continuous_at - age,
                 )
                 mm.hub.offer(
                     peer, image("green", square=True), time.monotonic(), source="proactive",
                 )
-                mm._voice_turn_at[rid] = time.monotonic()
+                if not idle:
+                    mm._voice_turn_at[rid] = time.monotonic()
                 if case == "missing":
                     await stream.aclose()
                 else:
@@ -300,12 +308,28 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                     assert pixels == fresh and received_at >= mm._voice_turn_at[rid]
 
                 turn_state = TurnState()
-                turn_state.on_human_speech_onset()
-                direction = case != "initiative"
-                turn = InteractionTurn(
-                    rid, turn_state.generation, "human" if direction else "initiative",
-                    question, is_directed=direction,
-                )
+                if idle:
+                    # Freeze only the selector at receipt 11; the ring still holds 10.
+                    now_cont = head._stream_received_continuous_at
+                    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(
+                        monotonic=lambda: received_at, time=time.time,
+                    ))
+                    monkeypatch.setattr(
+                        "desk_robot.multimodal.continuous_monotonic", lambda: now_cont,
+                    )
+                    admitted = turn_state.try_advance(priority=PRIORITY_INITIATIVE)
+                    assert admitted is not None
+                    turn = InteractionTurn(
+                        rid, admitted.value, "initiative", "", priority=PRIORITY_INITIATIVE,
+                        is_directed=False,
+                    )
+                else:
+                    turn_state.on_human_speech_onset()
+                    direction = case != "initiative"
+                    turn = InteractionTurn(
+                        rid, turn_state.generation, "human" if direction else "initiative",
+                        question, is_directed=direction,
+                    )
                 host = SimpleNamespace(
                     settings=settings, states={rid: object()}, turn_states={rid: turn_state},
                     multimodal=mm, heads=heads, scene=scene,
@@ -314,6 +338,14 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
                 registry = build_active_tool_registry(host, rid)
                 tool = ToolCall("direct-look", "look", {"question": question}, turn.turn_generation)
                 result, = await registry.execute_batch([tool], turn, turn_state)
+                if idle:
+                    turn_state.finish(turn.turn_generation)
+                    assert result.ok and not result.data["verified_motion"]
+                    requests = mm._metrics[rid]["camera_requests"]
+                    with capsys.disabled():
+                        print("Idle Look:", case, submitted, requests,
+                              result.data["latest_frame_age_ms"])
+                    assert requests == int(submitted == ["current blue"])
         finally:
             await mm.close()
 
@@ -325,7 +357,9 @@ async def test_direct_physical_brain_look_uses_canonical_same_turn_camera(case, 
         if case == "disabled":
             assert result.error == "camera_consent_disabled"
     else:
-        expected = "current blue"
+        # Reuse is permitted, not required. Refresh must reach the newer packet.
+        reused = case == "idle-recent" and not mm._metrics[rid]["camera_requests"]
+        expected = "prior red" if reused else "current blue"
         assert submitted == [expected]
         assert result.ok and result.data["description"] == expected
         assert result.data["captured"] is True
@@ -1779,6 +1813,80 @@ async def test_temporal_look_delivers_labeled_event_and_actual_latest(
             await service.close()
 
 
+async def test_temporal_regrant_waits_for_revoked_post_without_publishing_it(
+    settings, small_patch, monkeypatch,
+):
+    settings.voice_vision_tools_enabled = True
+    settings.vision_model = "local-vlm"
+    rid = settings.robots[0].id
+    now = 102.25
+    monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: now + 100)
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def record(request):
+        (message,) = json.loads(request.content)["messages"]
+        sent.append([base64.b64decode(value) for value in message["images"]])
+        answer = "The patch returned."
+        if len(sent) == 1:
+            entered.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue  # Both revocation and waiter cleanup may cancel the provider.
+            answer = "A light patch appeared."
+        reply = {"answer": answer, "visually_supported": True, "confidence": .9}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(record)) as client:
+        scene = OllamaScene(client, url="http://local:11434", model="local-vlm")
+        head = Head()
+        service = MultimodalOrchestrator(settings, {rid: head}, scene, asyncio.Lock())
+
+        def offer(first, middle):
+            for age, frame in zip((2.25, 1.25, .25), (first, middle, first), strict=True):
+                service.hub.offer_prepared(
+                    rid, frame, now - age, source="speech",
+                    received_continuous_at=now - age + 100,
+                )
+
+        blank, patch = map(_prepare, small_patch)
+        offer(blank, patch)
+        old = asyncio.create_task(service.look(rid, "What changed?"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            assert sent == [[blank[0], patch[0], blank[0]]]
+            (worker,) = service._model_admission.active()
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+            with pytest.raises(RuntimeError, match="Camera consent revoked"):
+                await asyncio.wait_for(old, timeout=2)
+            assert not service.hub.frames[rid] and not service.inference_lock.locked()
+            assert not service.hub.tool_history[rid]
+            now += 3
+            offer(patch, blank)
+            with pytest.raises(RuntimeError, match="unfinished revoked call"):
+                await service.look(rid, "What changed?")
+            assert len(sent) == 1 and not worker.done()
+            release.set()
+            done, _ = await asyncio.wait({worker}, timeout=2)
+            assert worker in done and worker.result() == "A light patch appeared."
+            assert not service.hub.tool_history[rid]
+            assert service._metrics[rid]["visual_answers"] == 0
+            fresh = await service.look(rid, "What changed?")
+            assert fresh["answer"] == "The patch returned." and fresh["frames_used"] == 3
+            assert len(sent) == 2 and sent[1] == [patch[0], blank[0], patch[0]]
+            assert head.captures == 0 and service._metrics[rid]["visual_answers"] == 1
+        finally:
+            release.set()
+            if not old.done():
+                old.cancel()
+            await asyncio.gather(old, return_exceptions=True)
+            await service.close()
+
+
 async def test_temporal_look_accepts_detailed_latest_after_blank_but_checks_every_jpeg(
     small_patch, monkeypatch,
 ):
@@ -2548,6 +2656,110 @@ async def test_camera_failure_does_not_release_authenticated_human_speech():
         assert not service.hub.user_active("robot-01", time.monotonic())
     finally:
         await service.close()
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["idle", "decoding"])
+async def test_human_planner_during_stream_decode(
+    settings, tokens, mock_http_network, monkeypatch, held,
+):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from desk_robot import multimodal, runtime
+    from desk_robot.api import create_app
+    from desk_robot.simulator import SimulatedHead, SimulatedSpeaker
+
+    settings.robots = settings.robots[:1]
+    settings.mode = "hardware"
+    settings.pet_autostart_enabled = False
+    settings.camera_enabled = settings.voice_vision_tools_enabled = True
+    settings.model_endpoint_url = "http://127.0.0.1:11434"
+    settings.model_name = "fixture-planner"
+    settings.model_api_format = "ollama"
+    settings.vision_model = "fixture-vision"
+    for robot in settings.robots:
+        robot.motion_enabled = False
+    rid = settings.robots[0].id
+    heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    entered, release = threading.Event(), threading.Event()
+    consumed = asyncio.Event()
+    worker = None
+    requests = []
+    question = "What should we talk about?"
+
+    async def feed():
+        yield image(square=True), time.monotonic()
+        consumed.set()
+        await asyncio.Event().wait()
+
+    def decode(jpeg):
+        entered.set()
+        if held and not release.wait(5):
+            raise RuntimeError("Decoder not released")
+        return _prepare(jpeg)
+
+    def model(request):
+        if request.url.path == "/api/status":
+            assert request.method == "GET" and not request.content
+            return httpx.Response(200, json={"cloud": {"disabled": True}})
+        assert request.url.path == "/api/chat"
+        body = json.loads(request.content)
+        assert body["model"] == settings.model_name
+        assert not any(m.get("images") for m in body["messages"])
+        context = json.loads(body["messages"][1]["content"])
+        assert context["role"] == "human" and context["text"] == question
+        requests.append(time.monotonic())
+        return httpx.Response(200, json={"message": {"content": '{"action":"silence"}'}})
+
+    heads[rid].stream_frames = feed
+    heads[rid].snapshot = AsyncMock(side_effect=AssertionError("Unexpected fallback"))
+    monkeypatch.setattr(multimodal, "_prepare", decode)
+    async with mock_http_network(model):
+        owner = runtime.Runtime(settings, heads=heads, speaker=SimulatedSpeaker(), vision=object())
+        visual = owner.multimodal
+        app = create_app(settings, runtime=owner)
+        app.state.runtime = owner
+        app.state.operator_token = tokens["DESK_ROBOT_API_TOKEN"]
+        app.state.tool_token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+        try:
+            visual.start_streams()
+            assert await asyncio.to_thread(entered.wait, 2)
+            if held:
+                worker, = visual._preprocess_futures
+                assert worker.running()
+            else:
+                await asyncio.wait_for(consumed.wait(), 2)
+                assert visual.hub.frames[rid]
+            assert visual.stream_owns_camera(rid)
+            start = time.monotonic()
+            await owner._on_voice_interrupt(rid, "speech_start")
+            assert visual.hub.user_active(rid, time.monotonic())
+            await owner._on_voice_interrupt(rid, "speech_end")
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://127.0.0.1", trust_env=False,
+            ) as client:
+                reply = await client.post(
+                    f"/v1/pet/{rid}/turn", json={"event_id": "desk-human", "text": question},
+                    headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+                )
+            result = reply.raise_for_status().json()
+            assert result["action"] == "silence" and result["event_id"] == "desk-human"
+            assert len(requests) == 1 and not owner.conversation.speaker.spoken
+            outcomes = owner.memory.list_outcomes(rid)
+            terminal, = [row for row in outcomes if row.event_id == "desk-human"]
+            assert (terminal.chosen_action, terminal.outcome) == ("silence", "silence")
+            if held:
+                assert not worker.done() and not consumed.is_set()
+            print("D5 synthetic onset to planner ms", held, round(1000 * (requests[0] - start), 2))
+            assert visual.stream_owns_camera(rid) and not owner.coordinator.jobs
+            heads[rid].snapshot.assert_not_awaited()
+        finally:
+            release.set()
+            try:
+                if worker is not None:
+                    await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(worker)), 2)
+            finally:
+                await owner.close()
 
 
 async def test_jpeg_resize_worker_cannot_block_new_vad_on_event_loop(monkeypatch):
@@ -3694,6 +3906,75 @@ async def test_queued_voice_question_rechecks_source_before_snapshot(successor):
         assert calls == [3]
     finally:
         await service.close()
+
+
+async def test_operator_look_after_cancelled_camera_read(settings, tokens):
+    from desk_robot.api import create_app
+
+    settings.camera_enabled = settings.voice_vision_tools_enabled = True
+    settings.vision_model = "fixture-vision"
+    rid = settings.robots[0].id
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    old, fresh = image("red", square=True), image("white", square=True)
+    expected = _prepare(fresh)[0]
+    assert _prepare(old)[0] != expected
+
+    class Camera(Head):
+        async def snapshot(self):
+            self.captures += 1
+            if self.captures > 1:
+                return fresh
+            entered.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+            return old
+
+    head, scene = Camera(), Vision()
+    visual = MultimodalOrchestrator(settings, {rid: head}, scene, asyncio.Lock())
+    owner = SimpleNamespace(
+        multimodal=visual, coordinator=SimpleNamespace(robot=settings.robot), close=visual.close,
+    )
+    app = create_app(settings, runtime=owner)
+    path = f"/v1/pet/{rid}/look"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://mac.invalid",
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+        trust_env=False,
+    ) as client:
+        pending = asyncio.create_task(client.post(path, json={"question": "What is here?"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            worker = visual._head_snapshot_tasks[rid]
+            pending.cancel()
+            done, _ = await asyncio.wait({pending}, timeout=3)
+            assert pending in done and pending.cancelled()
+            await asyncio.wait_for(cancelled.wait(), 3)
+            denied = await asyncio.wait_for(
+                client.post(path, json={"question": "What can you see?"}), 3,
+            )
+            assert denied.status_code == 409
+            assert denied.json()["error"] == "Previous XIAO camera snapshot still in flight"
+            assert not worker.done() and head.captures == 1 and not scene.calls
+
+            release.set()
+            await asyncio.wait_for(asyncio.shield(worker), 3)
+            assert not visual.hub.frames[rid]
+            assert not visual.hub.recent_tool_context(rid, time.monotonic())
+            question = "What is visible now?"
+            reply = await client.post(path, json={"question": question})
+            assert reply.status_code == 200 and reply.json()["frames_used"] == 1
+            assert reply.json()["motor_authorized"] is False
+            assert head.captures == 2 and scene.calls == [(question, [expected])]
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            if task := visual._head_snapshot_tasks.get(rid):
+                await asyncio.wait_for(asyncio.shield(task), 3)
 
 
 async def test_cancel_resistant_snapshot_keeps_physical_read_owned_across_turns(
@@ -5305,7 +5586,9 @@ async def test_camera_opt_out_purges_every_hub_without_wait(settings, regrant):
         await service.close()
 
 
-async def test_optional_fleet_native_admission_retains_human_and_cancellation_budget(monkeypatch):
+async def test_optional_fleet_native_admission_retains_human_and_cancellation_budget(
+    monkeypatch, capsys,
+):
     import threading
 
     import desk_robot.multimodal as media
@@ -5314,6 +5597,7 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
     entered = threading.Event()
     release = threading.Event()
     seen = []
+    received = {}
 
     def prepare(jpeg):
         seen.append(jpeg)
@@ -5331,8 +5615,9 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
     )
 
     async def offer(robot, jpeg):
+        received[robot] = time.monotonic()
         return await visual._prepare_bounded(
-            jpeg, robot_id=robot, received=time.monotonic(), admit=lambda: True,
+            jpeg, robot_id=robot, received=received[robot], admit=lambda: True,
         )
 
     active = asyncio.create_task(offer(pets[0], b"active"))
@@ -5350,7 +5635,14 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
         with pytest.raises(FrameAdmissionDropped, match="superseded"):
             await pending[0]
         assert seen == [b"active"]
+        waiting = pending[1:]
+        assert len(waiting) == len(received) == len(pets)
+        assert not any(task.done() for task in waiting)
+        oldest = min(received.values())  # Latest offer per pet, excluding the superseded ticket.
+        start = time.monotonic()
         human = await visual._prepare_bounded(b"human", priority=True)
+        end = time.monotonic()
+        assert not any(task.done() for task in waiting)
         assert human[0] == b"human"
         assert seen == [b"active", b"human"]
         release.set()
@@ -5359,6 +5651,12 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
             *(robot.encode() for robot in pets[1:]), b"latest",
         ]
         assert seen == [b"active", b"human", b"latest", *(r.encode() for r in pets[1:])]
+        with capsys.disabled():
+            print(
+                "D5 waiting, oldest receipt ms before/after, priority stub ms:",
+                len(waiting), 1000 * (start - oldest), 1000 * (end - oldest), 1000 * (end - start),
+                flush=True,
+            )
     finally:
         release.set()
         await asyncio.gather(active, *pending, return_exceptions=True)
@@ -6225,3 +6523,174 @@ async def test_stream_preserves_a_faint_object_and_only_confirms_it_if_persisten
         assert not head.captures and not vision.calls
     finally:
         await visual.close()
+
+
+@pytest.mark.parametrize("scene", [
+    "static", "flicker", "occlusion", "change",
+    "static-hue", "brief-hue", "lasting-hue", "brief-bright", "brief-hue-2fps",
+])
+async def test_stream_during_spoken_visual_question(monkeypatch, scene):
+    from desk_robot import multimodal
+
+    rid, stamp = "robot-01", 100.0
+    finished = asyncio.Event()
+    monkeypatch.setattr(multimodal, "time", SimpleNamespace(monotonic=lambda: stamp))
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: stamp)
+    decoded = []
+
+    def prepare(data):
+        result = _prepare(data)
+        decoded.append((stamp, data, result[1]))
+        return result
+
+    monkeypatch.setattr(multimodal, "_prepare", prepare)
+    publish_all = scene == "brief-hue-2fps"
+    color_case = publish_all or scene in ("static-hue", "brief-hue", "lasting-hue", "brief-bright")
+    if color_case:
+        def tile(y, cr):
+            photo = Image.new("YCbCr", (160, 120), (128, 128, 128))
+            photo.paste((y, 116, cr), (32, 32, 80, 64))
+            out = BytesIO()
+            photo.save(out, "JPEG", quality=100, subsampling=0)
+            return out.getvalue()
+
+        base = tile(48, 152)
+        event = tile(160 if scene == "brief-bright" else 48, 104)
+        tail = (base if scene == "static-hue" else event, event if scene == "lasting-hue" else base)
+    else:
+        base = image(square=True)
+        blank = image()
+        with Image.open(BytesIO(base)) as source:
+            brighter = BytesIO()
+            source.point(lambda v: min(v + 20, 255)).save(brighter, "JPEG", quality=95)
+        tail = {
+            "static": (base, base), "flicker": (brighter.getvalue(), base),
+            "occlusion": (blank, base), "change": (blank, blank),
+        }[scene]
+
+    class Feed(Head):
+        async def stream_frames(self):
+            nonlocal stamp
+            for index, data in enumerate((base, base, base, *tail)):
+                if index == 2:
+                    stamp = 100.75
+                    visual.voice_started(rid)
+                stamp = 100.0 + index * 0.5
+                yield data, stamp
+            finished.set()
+            await asyncio.Event().wait()
+
+    calls, wire = [], []
+    reply = "A camera view is visible."
+
+    def record(request):
+        assert request.method == "POST" and request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["model"] == "local-vlm"
+        message, = payload["messages"]
+        wire.append([base64.b64decode(x) for x in message["images"]])
+        result = {"answer": reply, "visually_supported": True, "confidence": 0.9}
+        return httpx.Response(200, json={"message": {"content": json.dumps(result)}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(record), trust_env=False)
+    vision = OllamaScene(client, url="http://local:11434", model="local-vlm")
+    original = vision.answer
+
+    async def observe(question, jpeg_frames, *, admit=None):
+        calls.append((question, jpeg_frames.copy()))
+        return await original(question, jpeg_frames, admit=admit)
+
+    monkeypatch.setattr(vision, "answer", observe)
+    head = Feed()
+    visual = MultimodalOrchestrator(
+        config(), {rid: head, "robot-02": Head()}, vision, asyncio.Lock(),
+    )
+    if publish_all:
+        # Change publication cadence only. The five input frames and voice onset are identical.
+        visual.hub.speaking_fps = 2.0
+    visual.start_streams()
+    try:
+        await asyncio.wait_for(finished.wait(), 5)
+        stats = visual.status(rid)["software_timings"]
+        changed = scene in ("occlusion", "change")
+        assert stats["stream_frames_received"] == len(decoded) == 5
+        assert not stats["stream_reconnects"]
+        assert [raw for _, raw, _ in decoded] == [base, base, base, *tail]
+        assert [t for t, _, _ in decoded] == [100, 100.5, 101, 101.5, 102]
+        assert not calls and not wire and not head.captures
+        answer = await visual.look(rid, "What changed?")
+        (question, frames), = calls
+        assert question == "What changed?" and not head.captures
+        if color_case:
+            before, during = decoded[2][2], decoded[3][2]
+            if scene == "brief-bright":
+                assert multimodal.propose_keyframe(before, during).mask
+                assert multimodal.propose_keyframe(during, before).mask
+            else:
+                assert before == during
+            red, green = _prepare(base)[0], _prepare(event)[0]
+            for jpeg, sign in ((red, 1), (green, -1)):
+                with Image.open(BytesIO(jpeg)) as photo:
+                    r, g, _ = photo.getpixel((50, 40))
+                    assert sign * (r - g) > 30
+            assert wire == [frames] and answer["answer"] == reply
+            assert answer["latest_frame_age_ms"] == 0
+            assert answer["frames_used"] == len(frames)
+            if publish_all:
+                assert stats["stream_frames_selected"] == 5 and not stats["stream_frames_skipped"]
+                assert [(f.received_at, f.jpeg) for f in visual.hub.frames[rid]] == [
+                    (101, red), (101.5, green), (102, red),
+                ]
+            expected = {"static-hue": [red, red], "lasting-hue": [red, green]}
+            assert frames == expected.get(scene, [red, green, red]), (
+                scene, [(f.received_at, f.motion_fraction) for f in visual.hub.frames[rid]],
+                stats["stream_frames_selected"], stats["stream_frames_skipped"],
+                answer["oldest_frame_age_ms"], [f == green for f in frames],
+            )
+            return
+        expected = {
+            "static": [base, base], "flicker": [base, base],
+            "occlusion": [base, blank, base], "change": [base, blank],
+        }[scene]
+        assert frames == [_prepare(x)[0] for x in expected]
+        assert wire == ([] if scene == "change" else [frames])
+        assert answer["answer"] == (VISION_ABSTENTION if scene == "change" else reply)
+        metrics = visual.status(rid)["software_timings"]
+        assert metrics["visual_questions"] == metrics["visual_answers"] == 1
+        assert metrics["visual_errors"] == 0
+        if scene == "flicker":
+            before, bright, restored = (gray for _, _, gray in decoded[-3:])
+            assert before == restored
+            with Image.open(BytesIO(base)) as source:
+                control = BytesIO()
+                source.save(control, "JPEG", quality=95)
+            recoded = _prepare(control.getvalue())[1]
+            shifted = bytes(min(v + 20, 255) for v in before)
+            diagnostics = {}
+            for name, sample in (("recoded", recoded), ("shifted", shifted), ("actual", bright)):
+                forward = multimodal.propose_keyframe(before, sample).fraction
+                reverse = multimodal.propose_keyframe(sample, before).fraction
+                diagnostics[name] = (forward, reverse)
+            diagnostics["ring"] = [
+                (f.received_at, f.motion_fraction) for f in visual.hub.frames[rid]
+            ]
+            diagnostics["adapter"] = (len(frames), len(wire), answer["oldest_frame_age_ms"])
+        assert stats["stream_frames_selected"] == (5 if changed else 4), (
+            str(diagnostics) if scene == "flicker" else scene
+        )
+        assert stats["stream_frames_skipped"] == (0 if changed else 1)
+        assert len(frames) == answer["frames_used"] == (3 if scene == "occlusion" else 2)
+        assert answer["latest_frame_age_ms"] == 0
+        assert answer["oldest_frame_age_ms"] == (1000 if changed else 1500)
+        samples = []
+        for jpeg in frames:
+            with Image.open(BytesIO(jpeg)) as photo:
+                samples.append(photo.convert("L").getpixel((50, 40)) < 64)
+        assert samples == {
+            "static": [True, True], "flicker": [True, True],
+            "occlusion": [True, False, True], "change": [True, False],
+        }[scene]
+    finally:
+        visual.voice_ended(rid)
+        await visual.close()
+        await client.aclose()

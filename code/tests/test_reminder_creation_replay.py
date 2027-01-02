@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from types import SimpleNamespace
 
 import httpx
@@ -50,6 +51,39 @@ async def _remind(store, source, *proposals):
         for i, args in enumerate(proposals)
     ]
     return await registry.execute_batch(calls, turn, state)
+
+
+async def test_reminder_list_distinguishes_empty_from_unavailable(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    query = {"op": "list"}
+    empty, = await _remind(store, "empty", query)
+    assert empty.ok and empty.data["total"] == 0
+    store.create_standing_intent(_ROBOT, **_CHARGER)
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("Reminder read unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_standing_intents", unavailable)
+        failed, = await _remind(store, "unavailable", query)
+    recovered, = await _remind(store, "recovered", query)
+    assert recovered.ok and recovered.data["total"] == 1
+    assert not failed.ok and failed.status == "failed"
+
+
+async def test_reopened_reminder_list_distinguishes_deadline_from_due_time(tmp_path):
+    store = MemoryStore(tmp_path, [_ROBOT])
+    store.create_standing_intent(
+        _ROBOT, "timer", "tea", "Check tea.", now=100, due_at=110, deadline_at=120,
+    )
+    overdue = store.create_standing_intent(
+        _ROBOT, "timer", "oven", "Check oven.", now=100, due_at=115,
+    )
+    reopened = MemoryStore(tmp_path, [_ROBOT])
+    assert reopened.due_timer(_ROBOT) == overdue
+    result, = await _remind(reopened, "inventory", {"op": "list"})
+    assert result.ok and result.data["total"] == 1
+    assert [row["id"] for row in result.data["reminders"]] == [overdue.id]
 
 
 async def test_distinct_reminder_from_same_turn_is_not_acknowledged_as_saved(tmp_path):
@@ -764,3 +798,103 @@ async def test_caller_cancel_at_tool_result_boundary_keeps_only_completed_effect
                     fresh = await asyncio.create_task(fresh_after_caught_cancel())
                     assert fresh.status_code == 200, fresh.text
                     assert mem.get_standing_intent(intent_id).message == "Pack laptop."
+
+
+@pytest.mark.parametrize("boundary", ["retry", "fresh", "retained", "evicted"])
+async def test_reopened_duration_retry_cannot_answer_a_different_question(
+    tmp_path, monkeypatch, boundary,
+):
+    from test_forgotten_turn_replay import _call, _decision, _durable_turn_session, _tools
+    from test_phase7_virtual_sessions import _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    delay = "In five minutes."
+
+    if boundary in {"retained", "evicted"}:
+        capacity = 3 if boundary == "retained" else 2
+        monkeypatch.setattr(pet_brain, "_MAX_COMPLETED_TURNS_PER_ROBOT", capacity)
+
+    async def planner(context):
+        if context["text"] == "Nice weather.":
+            return _decision("silence")
+        if context.get("tool_results"):
+            return _decision("silence")
+        if context.get("timer_answer", {}).get("has_current_task"):
+            return _tools(_call("timer", "remind", op="create"))
+        return _decision("speak", "How long?")
+
+    async def check_bread(rt, ask, tea):
+        question = await ask("bread", "Remind me in a bit to check the bread.")
+        assert "How long" in question.raise_for_status().json()["text"]
+        if boundary != "fresh":
+            (await ask("tea-delay", delay)).raise_for_status()
+            assert list(rt.memory.list_standing_intents(_ROBOT)) == [tea]
+        (await ask("bread-delay", delay)).raise_for_status()
+        rows = rt.memory.list_standing_intents(_ROBOT)
+        assert tea in rows
+        bread, = [r for r in rows if r != tea]
+        assert bread.trigger_kind == "timer" and bread.message == "Remind you to check the bread"
+        assert bread.source_event_id == "bread" and bread.due_at == bread.created_at + 300
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
+        question = await ask("tea", "Remind me in a bit to stir the tea.")
+        assert "How long" in question.raise_for_status().json()["text"]
+        (await ask("tea-delay", delay)).raise_for_status()
+        tea, = rt.memory.list_standing_intents(_ROBOT)
+        assert tea.trigger_kind == "timer" and tea.message == "Remind you to stir the tea"
+        assert tea.source_event_id == "tea" and tea.due_at == tea.created_at + 300
+        if boundary in {"retained", "evicted"}:
+            (await ask("weather", "Nice weather.")).raise_for_status()
+            await check_bread(rt, ask, tea)
+            return
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
+        await check_bread(rt, ask, tea)
+
+
+@pytest.mark.parametrize("requested_minutes", [2, 10])
+async def test_relative_timer_edit_uses_requested_duration(
+    tmp_path, monkeypatch, requested_minutes,
+):
+    import time
+
+    from test_forgotten_turn_replay import _call, _decision, _durable_turn_session, _tools
+    from test_phase7_virtual_sessions import _set_env_tokens
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    auth = {"Authorization": f"Bearer {token}"}
+    now = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    async def planner(context):
+        if context.get("tool_results"):
+            return _decision("silence")
+        if context["text"].startswith("Remind me"):
+            return _tools(_call(
+                "create", "remind", op="create", trigger_kind="timer",
+                trigger_query="tea", message="Tea.", due_at=now + 120,
+            ))
+        timer, = context["standing_intents"]
+        return _tools(_call(
+            "edit", "remind", op="update", intent_id=timer["id"], due_at=now + 120,
+        ))
+
+    async with _durable_turn_session(tmp_path, auth, planner) as (rt, _, ask, *_):
+        (await ask("tea", "Remind me in five minutes to pour tea.")).raise_for_status()
+        before, = rt.memory.list_standing_intents(_ROBOT)
+        assert before.due_at == now + 300
+        now += 30
+        text = f"Change the tea reminder to {requested_minutes} minutes from now."
+        response = (await ask("later", text)).raise_for_status().json()
+        after, = rt.memory.list_standing_intents(_ROBOT)
+        assert (after.id, after.message) == (before.id, before.message)
+        if requested_minutes != 2 and not any(
+            r["data"].get("updated") for r in response["tool_results"]
+        ):
+            assert after == before
+            return
+        assert after.revision == before.revision + 1
+        assert after.due_at == now + requested_minutes * 60

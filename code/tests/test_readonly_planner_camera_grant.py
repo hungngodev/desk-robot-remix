@@ -395,3 +395,45 @@ def test_readonly_planner_rejects_late_or_invalid_model_clocks_then_accepts_fres
     assert fresh.status_code == 200 and replies == 2
     assert fresh.json()["tools"] == [{"route": "status", "payload": {}}]
     assert fresh.json()["motor_authorized"] is fresh.json()["charging_authorized"] is False
+
+
+@pytest.mark.parametrize(("question", "memory", "routes"), [
+    pytest.param("Where did you last see the blue bike?", True, ["voice-context"], id="past"),
+    pytest.param("Where did you last see the blue bike?", False, [], id="past-memory-off"),
+    pytest.param("Where do you see the blue bike right now?", True, ["look"], id="present"),
+    pytest.param("Do you remember where you last saw the blue bike?", True,
+                 ["voice-context"], id="recall"),
+    pytest.param("I remember the blue bike.", True, [], id="statement"),
+    pytest.param("Do you remember the blue bike and can you look at the desk?", True,
+                 ["voice-context", "look"], id="both"),
+])
+def test_readonly_plan_separates_last_sighting_from_live_view(
+    settings, tokens, question, memory, routes,
+):
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = memory
+    rid = settings.robots[0].id
+    requests = []
+
+    async def propose(history):
+        requests.append(history)
+        return '{"tools":[{"route":"voice-context"},{"route":"look"}]}'
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        conversation=SimpleNamespace(chat=SimpleNamespace(readonly_tool_plan=propose)),
+        multimodal=None, start=noop, close=noop,
+    )
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        response = client.post(f"/v1/pet/{rid}/plan-readonly", json={"transcript": question})
+    assert response.status_code == 200, response.text
+    assert len(requests) == 1 and question in requests[0][1]["content"]
+    plan = response.json()
+    assert plan["motor_authorized"] is plan["charging_authorized"] is False
+    assert plan["tools"] == [
+        {"route": route, "payload": {"question": question}} for route in routes
+    ], plan

@@ -438,15 +438,19 @@ async def test_s11_preview_discards_late_evidence(lab_http, monkeypatch, retire)
     assert not owner.coordinator.jobs and not head.world.armed
 
 
-@pytest.mark.parametrize("target,label,interrupt", [
-    ("key", "red keys", False),
-    ("candy", "wrapped candy", False),
-    ("key", "red keys", True),
+@pytest.mark.parametrize("target,label,event", [
+    ("key", "red keys", "hold"),
+    ("candy", "wrapped candy", "hold"),
+    ("key", "red keys", "stop"),
+    ("key", "red keys", "stop_after_release"),
+    ("key", "red keys", "slip"),
 ])
 async def test_s11_pickup_http_retains_world_and_reports_outcome(
-    lab_http, monkeypatch, target, label, interrupt,
+    lab_http, monkeypatch, target, label, event,
 ):
     import asyncio
+
+    from desk_robot.proactive_brain import proactive_pickup_status_receipt
 
     robot, owner, client, op, headers = lab_http
     head = owner.coordinator.heads[robot.id]
@@ -456,17 +460,34 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
     world.move_object(label, 380, 300)
     start = item.x_mm, item.y_mm
     capture = head.snapshot
-    raised = asyncio.Event()
+    stopping = event in {"stop", "stop_after_release"}
+    stop_ready = asyncio.Event()
     samples = []
 
     async def observe():
         jpeg = await capture()
-        if world.held_object == label and world.jaw_lift_mm >= 10:
+        if world.jaw_lift_mm < 10:
+            return jpeg
+        if world.held_object == label:
             samples.append(world.clock.now_ms)
-            raised.set()
-            if interrupt:
-                await asyncio.Event().wait()
+        released = samples and world.held_object is None
+        if (event == "stop" and samples) or (event == "stop_after_release" and released):
+            stop_ready.set()
+            await asyncio.Event().wait()
         return jpeg
+
+    if event == "slip":
+        read_aux = head.aux_status
+        slipped = []
+
+        async def sample_contact():
+            if samples and not slipped and world.clock.now_ms - samples[0] >= 600:
+                assert len(samples) == 1 and world.held_object == label
+                slipped.append(len(head.commands))
+                world.release_object()
+            return await read_aux()
+
+        monkeypatch.setattr(head, "aux_status", sample_contact)
 
     monkeypatch.setattr(head, "snapshot", observe)
     robot.motion_enabled = True
@@ -479,8 +500,11 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
     assert response.status_code == 202 and response.json()["result"] is None
     job_id = response.json()["id"]
     async with asyncio.timeout(20):
-        if interrupt:
-            await raised.wait()
+        if stopping:
+            await stop_ready.wait()
+            if event == "stop_after_release":
+                assert world.armed and len(samples) >= 2
+                assert samples[-1] - samples[0] >= 3000
             at_stop = len(head.commands)
             assert (await client.post(api + "/stop", headers=op)).status_code == 200
         task = owner.coordinator.tasks[job_id]
@@ -488,13 +512,23 @@ async def test_s11_pickup_http_retains_world_and_reports_outcome(
             await task
     job = (await client.get(api + "/jobs/latest-pickup", headers=headers)).json()
     assert job["id"] == job_id
+    receipt = proactive_pickup_status_receipt(owner.pet, robot.id)["data"]["pickup_status"]
+    assert (receipt["job_id"], receipt["state"]) == (job_id, job["state"])
+    assert receipt["physical_grasp_verified"] is False
     assert head.world is world and world.objects[label] is item
     assert not world.armed
-    if interrupt:
+    if stopping:
         assert job["state"] == "cancelled" and job["result"] is None
         assert not any(cmd.startswith(("drive ", "lift ", "grip "))
                        for cmd in head.commands[at_stop:])
-        assert world.held_object == label
+        assert world.held_object == (label if event == "stop" else None)
+        assert "two frames support placement after jaw withdrawal" not in job["events"]
+    elif event == "slip":
+        at_loss, = slipped
+        assert job["state"] == "failed" and job["result"] is None
+        assert "jaw contact missing or lost" in job["error"]
+        assert not any(cmd.startswith(("drive ", "lift ", "grip "))
+                       for cmd in head.commands[at_loss:])
     else:
         assert job["state"] == "succeeded", job["error"]
         assert job["result"]["placed_visually_verified"]
@@ -1067,3 +1101,44 @@ async def test_rotated_pickup_replay_preserves_successful_returns():
                     if r["outcome"] == "placed"}
     assert {kind for _, kind in baseline} == {"key", "candy"}
     assert baseline <= placed, baseline - placed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yaw, expected", [(0, (1300, 162)), (math.pi * 1000, (162, 1300))])
+async def test_dock_range_and_beacon_at_opposite_headings(yaw, expected):
+    pytest.importorskip("mujoco")
+    from desk_robot.desk_lab import LabDesk
+    from desk_robot.dock_ir import validate_motion_ir
+    from desk_robot.virtual_desk import VirtualDeskHead
+
+    world = LabDesk(
+        x_mm=300, y_mm=300, yaw_mrad=yaw,
+        objects={"block": DeskObject("block", 520, 450, (235, 25, 25), "block")},
+    )
+    head = VirtualDeskHead("pip", world)
+    try:
+        world.step(300)
+        status = await head.status()
+        front, sides = status["ranges"], status["side_ranges"]
+        # The dock face is at 120 + 18 mm. The opposite ray has no hit.
+        assert front["valid_mask"] & 16 and sides["valid_mask"] & 4
+        assert (front["mm"][4], sides["mm"][2]) == expected
+        assert not sides["motion_certified"]
+        both = await head.ir_status()
+        assert both["match"] and both["left_age_ms"] == both["right_age_ms"] == 0
+        assert both["provenance_source"] == "virtual"
+        for key in ("motor_authorized", "charging_authorized", "physical_qualified"):
+            assert both[key] is False
+        with pytest.raises(ValueError, match="Virtual NEC"):
+            validate_motion_ir(both, "pip", expected_dock_id=1, elapsed_ms=0)
+
+        world.set_dock_state(left_ir=False)
+        world.step(300)
+        masked = await head.ir_status()
+        assert not masked["match"] and not masked["left_valid"] and masked["right_valid"]
+        assert masked["left_seq"] == both["left_seq"] and masked["left_age_ms"] == 300
+        assert masked["right_seq"] > both["right_seq"] and masked["right_age_ms"] == 0
+        assert (world.x_mm, world.y_mm, world.yaw_mrad) == pytest.approx((300, 300, yaw))
+        assert not world.armed and world.motor == (0, 0) and not head.commands
+    finally:
+        world.release_camera()

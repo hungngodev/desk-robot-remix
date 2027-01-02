@@ -349,7 +349,9 @@ async def test_distinct_saved_project_roots_survive_reopen_and_forget_together(
     assert forgotten["projects_deleted"] == 2
 
 
-@pytest.mark.parametrize("case", ["missing", "foreign", "valid-replay", "rootless"])
+@pytest.mark.parametrize("case", [
+    "missing", "foreign", "valid-replay", "changed-proposal", "rootless",
+])
 async def test_new_project_origin_must_exist_for_pet_but_existing_project_outlives_idea(
     tmp_path, monkeypatch, case,
 ):
@@ -357,6 +359,7 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
     monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
     api, peer_api = "/v1/pet/robot-01", "/v1/pet/robot-02"
     title = "A durable project"
+    replay = case in {"valid-replay", "changed-proposal"}
     root_id = None
     two_pets = case == "foreign"
 
@@ -369,7 +372,12 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
         request = {"op": "promote_project", "title": title, "summary": "Initial progress"}
         if root_id is not None:
             request["idea_id"] = root_id
-        if case == "valid-replay" and context["text"] == "Promote this saved idea.":
+        if replay and context["text"] == "Promote this saved idea.":
+            if case == "changed-proposal":
+                request["next_experiment"] = "Compare colors."
+                return _native_project_calls([
+                    request, {**request, "next_experiment": "Compare shapes."},
+                ])
             # A duplicate wake of the same idea is not a second project or update.
             return _native_project_calls([request, {**request, "summary": "Repeated wake"}])
         return _native_project_calls([request])
@@ -379,7 +387,7 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
     ):
         if case == "missing":
             root_id = "idea_not_saved"
-        elif case in {"foreign", "valid-replay"}:
+        elif two_pets or replay:
             idea = await post((peer_api if two_pets else api) + "/ideas", {
                 "summary": "Original thought", "source_event_id": "independent-idea-source",
             })
@@ -395,10 +403,14 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
             return
         prior, = await projects()
         assert result["tool_results"][0]["data"]["project_id"] == prior["id"]
-        if case == "valid-replay":
+        if replay:
             again = result["tool_results"][1]
             assert again["data"]["project_id"] == prior["id"]
             assert prior["summary"] == "Initial progress"
+            if case == "changed-proposal":
+                assert prior["next_experiment"] == "Compare colors."
+            assert prior["revision"] == again["data"]["revision"] == 1
+            assert [row["data"]["created"] for row in result["tool_results"]] == [True, False]
             # Drive the existing idea-expiration owner with a controlled future time.
             # The independent project must not inherit the idea's short TTL.
             assert rt.memory.expire_ideas("robot-01", now=idea["expires_at"] + 1) == 1
@@ -412,7 +424,7 @@ async def test_new_project_origin_must_exist_for_pet_but_existing_project_outliv
         retry = await ask("promote-root", "Resume the original project.")
         assert retry["tool_results"][0]["data"]["project_id"] == prior["id"]
         assert await projects() == [prior]
-        if case == "valid-replay":
+        if replay:
             # A new event with the same durable root still resolves to the same project.
             reopened = await ask("wake-project", "Resume the original project.")
             assert reopened["tool_results"][0]["data"]["project_id"] == prior["id"]

@@ -79,6 +79,9 @@ async def test_actual_interruption_can_be_annotated_without_learning(feedback_ap
 
 @pytest.mark.parametrize(("select_outcome", "feedback", "signal"), [
     (False, "Helpful", "positive"), (True, "Not helpful", "negative"),
+    (True, "Thanks.", "positive"),
+    (True, "No thanks.", "negative"),
+    (True, "No, thanks.", "negative"),
     (True, "Rất hữu ích.", "positive"), (False, "Không hữu ích.", "negative"),
     (True, "Tôi chưa có ý kiến.", None), (True, "Cái này hay xảy ra.", None),
     (False, "Hữu ích không?", None), (True, "Không hay lắm.", "negative"),
@@ -200,6 +203,10 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
 
 @pytest.mark.parametrize(("text", "expected"), [
     ("Perfect timing", {"signal": "timing_positive"}),
+    ("I didn't like that idea. Good timing.", {"signal": "timing_positive", "topic": "negative"}),
+    ("Good timing. I didn't like that idea.", {"signal": "timing_positive", "topic": "negative"}),
+    ("I liked that idea. Wrong moment.", {"signal": "timing_negative", "topic": "positive"}),
+    ("Wrong moment. I liked that idea.", {"signal": "timing_negative", "topic": "positive"}),
     ("Helpful, and it was the right time.", {"signal": "timing_positive", "topic": "positive"}),
     ("Helpful, but it was not the right time.", {"signal": "timing_negative", "topic": "positive"}),
     ("Helpful, but it wasn't the right time.", {"signal": "timing_negative", "topic": "positive"}),
@@ -212,11 +219,36 @@ def test_timing_is_distinct_from_usefulness(tmp_path, text, topic):
 ])
 def test_timing_feedback_is_independent_of_the_topic(tmp_path, text, expected):
     store = MemoryStore(tmp_path, [_RID])
-    store.record_outcome(
-        _RID, event_id="art", cue="art", chosen_action="speak", outcome="spoken_confirmed",
+    yesterday = time.time() - 86400
+    profile = store.save_behavior_revision(
+        _RID, 0, character="A thoughtful gardener.", preferences=["Short replies."], now=yesterday,
     )
-    store.attach_outcome_feedback(_RID, "art", text)
-    assert _signal(MemoryStore(tmp_path, [_RID])) == {**expected, "event_id": "art"}
+    row = store.record_outcome(
+        _RID, revision=profile.revision, event_id="art", cue="art",
+        chosen_action="speak", outcome="spoken_confirmed", now=yesterday,
+    )
+    store.attach_outcome_feedback(_RID, "art", text, now=yesterday)
+    advice = {**expected, "event_id": "art"}
+    reopened = MemoryStore(tmp_path, [_RID])
+    assert _signal(reopened) == advice
+    assert reopened.feedback_source_event(_RID, advice) == "art"
+    assert reopened.get_outcome(_RID, row.id).feedback == text
+    assert reopened.get_effective_behavior(_RID) == profile
+
+    revised = reopened.save_behavior_revision(
+        _RID, profile.revision, character="A curious cloud watcher.",
+        preferences=profile.preferences,
+    )
+    revised_store = MemoryStore(tmp_path, [_RID])
+    assert _signal(revised_store) == advice
+    assert revised_store.get_effective_behavior(_RID) == revised
+    revised_store.reset_habits(_RID)
+
+    reset = MemoryStore(tmp_path, [_RID])
+    assert _signal(reset) is None
+    assert reset.feedback_source_event(_RID, advice) is None
+    assert reset.get_outcome(_RID, row.id).feedback == text
+    assert reset.get_effective_behavior(_RID) == revised
 
 
 @pytest.mark.parametrize("correction", ["Not helpful", "Good timing, but not helpful"])
@@ -699,3 +731,87 @@ def test_current_habit_database_can_learn_and_forget_after_reopen(tmp_path):
     reopened = MemoryStore(root, [_RID])
     reopened.forget_linked_context(_RID, event_ids=("note",))
     assert {h.key: h.value for h in reopened.list_habits(_RID)} == {"tempo": 3}
+
+
+@pytest.mark.parametrize(("rating", "signal"), [
+    (None, None),
+    ("Bad time.", {"signal": "timing_negative"}),
+    ("Good timing. I didn't like that idea.", {"signal": "timing_positive", "topic": "negative"}),
+    ("I liked that idea. Wrong moment.", {"signal": "timing_negative", "topic": "positive"}),
+    ("I didn't like that idea. Good timing.", {"signal": "timing_positive", "topic": "negative"}),
+], ids=["unanswered", "rated-next-day", "topic-no", "topic-yes", "topic-no-reversed"])
+async def test_delivered_invitation_needs_explicit_feedback(tmp_path, monkeypatch, rating, signal):
+    import json
+
+    from test_project_brain_tool_outcome import _authorized_project_session
+    from test_project_week import _activity_prompt, _invite, _opportunity, _say
+
+    token, _ = _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    now = time.mktime((2026, 2, 1, 14, 0, 0, 0, 0, -1))
+    localtime = time.localtime
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "localtime", lambda t=None: localtime(now if t is None else t))
+    invitation = "Would you like to try origami?"
+    prompts, systems = [], []
+    character = "A curious cloud watcher."
+
+    def advice():
+        return [
+            h["value"] for h in prompts[-1].get("habits", []) if h["key"] == "feedback_signal"
+        ]
+
+    def model(request):
+        systems.append(json.loads(request.content)["messages"][0]["content"])
+        prompts.append(_activity_prompt(request))
+        return _invite(invitation) if len(prompts) == 1 else _say('{"action":"silence"}')
+
+    async with _authorized_project_session(tmp_path, token, model) as (rt, _, _, _):
+        await _opportunity(rt)
+        assert rt.conversation.speaker.spoken == [(_RID, invitation)]
+        row, = rt.memory.list_outcomes(_RID)
+        assert row.outcome == "spoken_confirmed" and row.chosen_action == "speak"
+        assert row.event_id and row.feedback is None and _signal(rt.memory) is None
+
+    now += 86400
+    expected = dict(signal, event_id=row.event_id) if signal else None
+    async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+        assert rt.memory.get_outcome(_RID, row.id).feedback is None
+        assert _signal(rt.memory) is None
+        if rating:
+            result = await post(_PET + "/feedback", {
+                "event_id": row.event_id, "outcome_id": row.id, "feedback": rating,
+            })
+            assert result["updated"] == 1 and result["outcome_id"] == row.id
+            assert rt.memory.feedback_source_event(_RID, expected) == row.event_id
+        await _opportunity(rt)
+        assert len(prompts) == 2 and not rt.conversation.speaker.spoken
+        assert all(p["role"] == "initiative" for p in prompts)
+        assert advice() == ([expected] if rating else [])
+        if signal and "topic" in signal:
+            profile = rt.memory.get_effective_behavior(_RID)
+            saved = await post(_PET + "/behavior", {
+                "expected_revision": profile.revision,
+                "character": character,
+                "preferences": list(profile.preferences),
+            })
+            assert saved["revision"] > profile.revision and saved["character"] == character
+
+    fresh = MemoryStore(tmp_path / "memory", [_RID])
+    assert _signal(fresh) == expected
+    assert fresh.get_outcome(_RID, row.id).feedback == rating
+
+    if signal and "topic" in signal:
+        assert fresh.get_effective_behavior(_RID).character == character
+        now += 86400
+        for reset in (False, True):
+            async with _authorized_project_session(tmp_path, token, model) as (rt, post, _, _):
+                assert _signal(rt.memory) == expected
+                if reset:
+                    await post(_PET + "/habits/reset", {})
+                before = len(prompts)
+                await _opportunity(rt)
+                assert len(prompts) == before + 1 and prompts[-1]["role"] == "initiative"
+                assert character in systems[-1]
+                assert advice() == ([] if reset else [expected])
+                assert rt.memory.get_outcome(_RID, row.id).feedback == rating

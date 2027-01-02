@@ -478,6 +478,12 @@ async def test_actual_optional_history_quota_and_directed_visible_result(
             grouped = await asyncio.wait_for(group, 4)
             assert len(grouped["transcript"]) == held_history
             assert len(rt.conversation.speaker.spoken) == previous_spoken + held_history
+            if not hold_peer:
+                # Group return can precede peer persistence. Keep RID's writes held.
+                async with asyncio.timeout(3):
+                    while rt.conversation.group_activity_timeline(PEER)[0]["memory_write_pending"]:
+                        await asyncio.sleep(0.01)
+                assert not rt.conversation.group_activity_timeline(PEER)[0]["memory_write_failures"]
             assert admission.metrics()["pending_count"] == total_pending
             assert admission._optional_in_flight[(RID, False)] == held_history
             assert admission._optional_in_flight.get((PEER, False), 0) == (
@@ -683,7 +689,7 @@ async def until(predicate):
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize("hold_kind", ["history", "terminal"])
+@pytest.mark.parametrize("hold_kind", ["history", "terminal", "interrupted"])
 async def test_native_accounting_preserves_newer_directed_history_and_controls(
     tmp_path,
     tokens,
@@ -695,6 +701,8 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
     REPLY_A = "That reported whistle is interesting."
     REPLY_B = "Here is the note you asked about."
     QUESTION = "Please answer about my note."
+    correction = "Actually, tell me about the paper star."
+    corrected = "The paper star is folded from one sheet."
     PCM = b"\x10\x00" * 320
     cfg = load_settings(
         Path(__file__).resolve().parents[1] / "config/virtual-pet.toml",
@@ -711,6 +719,7 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
     app = create_app(cfg)
     clips = asyncio.Queue()
     played = []
+    stops = []
     contexts = []
     entered, release = threading.Event(), threading.Event()
     wav = BytesIO()
@@ -721,7 +730,7 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
     def service(request):
         data = json.loads(request.content)
         if request.url.path == "/v1/audio/speech":
-            assert data["input"] in {REPLY_A, REPLY_B}
+            assert data["input"] in {REPLY_A, REPLY_B, corrected}
             return httpx.Response(200, content=wav.getvalue())
         assert request.url.path == "/api/chat"
         raw = json.loads(
@@ -731,6 +740,8 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
         if raw["role"] == "observation":
             assert "whistle" in raw["text"] and SOUND in raw["text"]
             text = REPLY_A
+        elif raw["text"] == correction:
+            text = corrected
         else:
             assert raw["role"] == "human" and raw["text"] == QUESTION
             text = REPLY_B
@@ -750,6 +761,8 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
         )
 
     def send(command):
+        if command["op"] == "stop":
+            stops.append(command["id"])
         if command["op"] == "play":
             clips.put_nowait(command)
             played.append(command["id"])
@@ -799,7 +812,7 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
                 assert release.wait(6)
             return underlying_remember(robot_id, event_id, summary, *args, **kwargs)
 
-        if hold_kind == "terminal":
+        if hold_kind != "history":
             monkeypatch.setattr(memory, "record_outcome", held_record)
         else:
             monkeypatch.setattr(memory, "remember", held_history)
@@ -843,6 +856,7 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
             offered = await post("/sound-event", {"kind": "whistle", "description": SOUND})
             assert offered["admitted"], rt.pet.states[RID].last_initiative_suppression
             clip_a = await get_clip()
+            observation = rt.pet._speech_task
             a_id = await ack(clip_a, True)
             assert await asyncio.to_thread(entered.wait, 4), "actual terminal worker never reached"
             # A reached actual post-transmission history or terminal accounting.
@@ -853,25 +867,46 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
 
             pending_b = asyncio.create_task(post("/turn", {"text": QUESTION, "event_id": B_EVENT}))
             clip_b = await get_clip()
-            b_id = await ack(clip_b, True)
-            assert b_id != a_id and clip_b["id"] != clip_a["id"]
-            answer = await asyncio.wait_for(pending_b, 4)
-            assert answer["text"] == REPLY_B and answer["action"] == "speak"
-            assert speaker.last_playback_confirmed_for(RID, utterance_id=b_id) is True
+            if hold_kind == "interrupted":
+                phrase = dict(
+                    epoch=rt.virtual_media.status(RID)["mic_epoch"], phrase=1, text=correction,
+                )
+                await voice.event(dict(event="onset", **phrase))
+                assert stops == [clip_b["id"]]
+                assert not speaker.last_playback_confirmed_for(RID)
+                interrupted = await asyncio.wait_for(pending_b, 4)
+                assert not interrupted["text"] and interrupted["action"] == "silence"
+                await voice.event(dict(event="words", **phrase))
+                clip_c = await get_clip()
+                await voice.event(dict(event="ended", id=clip_b["id"], played=True))
+                assert not speaker.last_playback_confirmed_for(RID)
+                latest_id = await ack(clip_c, True)
+                await asyncio.wait_for(voice.turn, 4)
+                latest_event = f"mac_{voice.owner}_1"
+            else:
+                latest_id = await ack(clip_b, True)
+                answer = await asyncio.wait_for(pending_b, 4)
+                assert answer["text"] == REPLY_B and answer["action"] == "speak"
+                latest_event = B_EVENT
+            assert latest_id != a_id and len(set(played)) == len(played)
+            assert speaker.last_playback_confirmed_for(RID, utterance_id=latest_id) is True
             assert not speaker.last_playback_confirmed_for(RID, utterance_id=a_id)
             b_style = style()
             b_owner = style_owner()
-            (b_row,) = memory.list_outcomes(RID)
-            assert b_row.event_id == B_EVENT
-            assert b_row.outcome == "spoken_confirmed"
+            outcomes = memory.list_outcomes(RID)
+            if hold_kind == "interrupted":
+                outcomes = [row for row in outcomes if row.outcome == "spoken_confirmed"]
+            (latest,) = outcomes
+            assert latest.event_id == latest_event
+            assert latest.outcome == "spoken_confirmed"
             assert b_style is not None
             assert b_style.value == {"role": "human", "outcome": "spoken"}
-            assert b_owner == B_EVENT
+            assert b_owner == latest_event
             assert entered.is_set() and not release.is_set()
 
             assert rt.memory_admission.metrics()["pending_count"] == 1
-            if hold_kind == "terminal":
-                assert len(captured_a) == 1 and b_row.created_at >= captured_a[0]
+            if hold_kind != "history":
+                assert len(captured_a) == 1 and latest.created_at >= captured_a[0]
             else:
                 assert rt.memory_admission._per_robot_optional_limit == 4
                 assert rt._input_permission_owner == RID
@@ -886,22 +921,28 @@ async def test_native_accounting_preserves_newer_directed_history_and_controls(
                     rt.memory_admission.metrics()["committed_required_count"] == required_before + 1
                 )
                 assert rt.memory_admission.metrics()["pending_count"] == 1
-            # B is durably visible before old A's actual SQLite recorder.
-            assert memory.get_outcome(RID, b_row.id).event_id == B_EVENT
-            assert len(played) == 2
+            # The newest confirmed reply is durable before A's actual SQLite recorder.
+            assert memory.get_outcome(RID, latest.id).event_id == latest_event
+            expected = 3 if hold_kind == "interrupted" else 2
+            assert len(played) == expected
             release.set()
+            if observation is not None:
+                await asyncio.gather(observation, return_exceptions=True)
             await rt.memory_admission.drain()
-            await until(lambda: rt.pet._speech_task is None or rt.pet._speech_task.done())
-            if hold_kind == "terminal":
+            if hold_kind != "history":
                 (a_row,) = [
                     row for row in memory.list_outcomes(RID) if row.cue.startswith("observation:")
                 ]
                 assert a_row.created_at == captured_a[0]
-                assert a_row.created_at <= b_row.created_at
-                assert a_row.outcome == "spoken_confirmed" and a_row.event_id != B_EVENT
-                assert style_owner() == B_EVENT
+                assert a_row.created_at <= latest.created_at
+                assert a_row.outcome == "spoken_confirmed" and a_row.event_id != latest_event
+                assert style_owner() == latest_event
                 assert memory.get_episode(RID, source.event_id) is not None
-            assert len(played) == 2 and not rt.coordinator.has_motion_authority(RID)
+            if hold_kind == "interrupted":
+                assert [
+                    (row["robot_id"], row["utterance_id"], row["text"]) for row in speaker.spoken
+                ] == [(RID, a_id, REPLY_A), (RID, latest_id, corrected)]
+            assert len(played) == expected and not rt.coordinator.has_motion_authority(RID)
         finally:
             release.set()
             await voice.close()
@@ -1075,3 +1116,79 @@ async def test_actual_silent_terminal_releases_peer_floor_only_after_decision(
             release.set()
             release_model.set()
             await rt.memory_admission.drain()
+
+
+@pytest.mark.parametrize("resist", [False, True])
+async def test_shutdown_owns_scheduled_provider_until_settled(tmp_path, monkeypatch, resist):
+    from test_phase7_virtual_sessions import _make_settings, _set_env_tokens
+    from test_project_brain_tool_outcome import _native_project_calls
+    from test_project_week import _activity_prompt, _opportunity, _say
+
+    _set_env_tokens(monkeypatch)
+    monkeypatch.delenv("DESK_ROBOT_SPEECH_TOKEN", raising=False)
+    settings = _make_settings(tmp_path)
+    settings.pet_autostart_enabled = settings.camera_enabled = False
+    app = create_app(settings)
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def provider(request):
+        assert _activity_prompt(request)["role"] == "initiative"
+        calls.append(asyncio.current_task())
+        if len(calls) > 1:
+            return _say('{"action":"silence"}')
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            if not resist:
+                raise
+            await asyncio.wait_for(release.wait(), 10)
+        return _native_project_calls([{"op": "promote_project", "title": "Late puzzle"}])
+
+    transport = httpx.MockTransport(provider)
+    async with httpx.AsyncClient(transport=transport, trust_env=False) as model:
+        try:
+            try:
+                async with app.router.lifespan_context(app):
+                    old = app.state.runtime
+                    old.conversation.chat.client = model
+                    old.pet.states[RID].enabled = True
+                    old.pet.set_voice_monitor_ready(True)
+                    await old.pet._reconsider_activity()
+                    owner = old.pet._speech_tasks[RID]
+                    await asyncio.wait_for(entered.wait(), 3)
+                    admission = old.pet._proactive_chat_admission
+                    assert admission.active() == {calls[0]} and calls[0] is not owner
+                    assert not owner.done()
+                assert cancelled.is_set() and owner.done() and old.process_shutdown_confirmed
+                active_at_close = calls[0] in admission.active()
+            except (RuntimeError, TimeoutError) as exc:
+                if not resist or not cancelled.is_set() or old.process_shutdown_confirmed:
+                    raise
+                assert "shutdown unconfirmed" in str(exc) or "did not stop" in str(exc)
+                assert calls[0] in admission.active()
+                release.set()
+                await asyncio.gather(calls[0], return_exceptions=True)
+                await old.close()
+                assert old.process_shutdown_confirmed
+                active_at_close = False
+
+            async with app.router.lifespan_context(app):
+                fresh = app.state.runtime
+                assert fresh is not old
+                fresh.conversation.chat.client = model
+                await _opportunity(fresh)
+                assert len(calls) == 2
+                overlap = not calls[0].done()
+                release.set()
+                await asyncio.gather(calls[0], return_exceptions=True)
+                assert not admission.active()
+                assert not fresh.memory.list_projects(RID)
+                assert not old.conversation.speaker.spoken
+                assert not fresh.conversation.speaker.spoken
+                assert not active_at_close and not overlap, (active_at_close, overlap)
+        finally:
+            release.set()
+            await asyncio.gather(*calls, return_exceptions=True)
